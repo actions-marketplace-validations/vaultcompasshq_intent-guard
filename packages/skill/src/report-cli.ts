@@ -4,7 +4,14 @@ import {
   renderConductorReportMarkdown,
 } from "@vaultcompass/intent-guard-core";
 import { collectChangedPaths } from "./changed-paths.js";
-import { isHelpFlag, isVersionFlag, printUsage, printVersion } from "./usage.js";
+import {
+  isHelpFlag,
+  isVersionFlag,
+  listValueAt,
+  missingValue,
+  printUsage,
+  printVersion,
+} from "./usage.js";
 
 const USAGE = `Usage: intent-guard report [flags]
 
@@ -36,10 +43,27 @@ proposes to change. The contract summarised is the base ref's, because that
 is the one the gate judged against.`;
 
 // A usage error is not a help request: it goes to stderr and exits non-zero.
-function badUsage(): never {
+// The offending argument is named when there is one, because "here is the
+// usage" leaves the reader to diff their command against it by eye.
+function badUsage(reason?: string): never {
+  if (reason) console.error(`error: ${reason}`);
   console.error(USAGE);
   process.exit(1);
 }
+
+// The flags that take a value and drop into the trailing arm when it is
+// missing. The scalar ones are parsed by the `&& argv[i + 1]` arms below; the
+// list ones use listValueAt, which accepts an empty string and refuses a
+// following flag. --base and --trust-base are deliberately absent: they check
+// their own value and answer for themselves, and listing them here would
+// change what they accept.
+const VALUE_FLAGS = new Set([
+  "--project",
+  "--paths",
+  "--signals",
+  "--message",
+  "--previous-contract",
+]);
 
 function parseArgs(argv: string[]) {
   let projectRoot = ".";
@@ -60,9 +84,9 @@ function parseArgs(argv: string[]) {
     const arg = argv[i];
     if (arg === "--project" && argv[i + 1]) {
       projectRoot = argv[++i];
-    } else if (arg === "--paths" && argv[i + 1]) {
+    } else if (arg === "--paths" && listValueAt(argv, i) !== undefined) {
       paths.push(...argv[++i].split(",").filter(Boolean));
-    } else if (arg === "--signals" && argv[i + 1]) {
+    } else if (arg === "--signals" && listValueAt(argv, i) !== undefined) {
       signals.push(...argv[++i].split(",").filter(Boolean));
     } else if (arg === "--message" && argv[i + 1]) {
       userMessage = argv[++i];
@@ -92,6 +116,17 @@ function parseArgs(argv: string[]) {
       help = true;
     } else if (isVersionFlag(arg)) {
       version = true;
+    } else if (VALUE_FLAGS.has(arg)) {
+      // A known flag that arrived without its value, before the arm below.
+      // `--paths ""` does not reach here: an empty list is a value, and it is
+      // the one a pull-request runner sends when the diff against the base is
+      // empty. See the longer note in check-cli.ts.
+      badUsage(missingValue(arg));
+    } else {
+      // Refused rather than dropped. See the longer note in check-cli.ts: a
+      // silently ignored `--trust-bse` left this reading its control inputs
+      // from the head instead of the base ref, and said nothing about it.
+      badUsage(`unknown option '${arg}'`);
     }
   }
 

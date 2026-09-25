@@ -18,7 +18,7 @@ const darkModeContract: IntentContract = {
   ],
   constraints: [
     {
-      source: "CLAUDE.md",
+      source: "user-stated",
       rule: "Never send telemetry to third-party analytics services",
       priority: "critical",
     },
@@ -71,7 +71,7 @@ describe("drift scorer generality (novel vocabulary)", () => {
   it("does not flag in-scope tokens shared with an out-of-scope phrase", () => {
     // "preference" appears in both in-scope (local storage) and out-of-scope
     // (server-side sync). Touching the local preference must not trip on the
-    // shared word — only the discriminating "server"/"sync" tokens should.
+    // shared word -- only the discriminating "server"/"sync" tokens should.
     const result = scoreDrift(darkModeContract, {
       changedPaths: ["src/settings/preference-store.ts"],
     });

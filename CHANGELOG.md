@@ -7,6 +7,233 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Changed
+
+- A constraint whose `source` is a prose rules file (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, or cursor rules) is advisory-only: a strong match is still reported, with the matched term in the message, but it never raises `constraint_violation`, `criticalViolated`, or the exit code. This holds even after `intent-guard freeze` writes the constraint into the frozen contract, because freezing does not change its `source`. The only route to a blocking constraint is `intent-guard correct --promote`, which records `source: user-correction`.
+- `intent-guard check --previous-contract` now scores both contracts with the loaded drift thresholds, including `strong_coverage` and `partial_coverage`.
+- The action hardening drift check pins the npm 10.5.2 floor comparisons, the version-shape regex and its occurrence count, `npm install` with `--ignore-scripts`, and the `npm audit signatures` subshell. Each pin was proven by deleting the real line while comment copies survived. `IG_TAG_*` is now `IG_TAG_SCANNER_*`. `pnpm lint` runs the family hygiene guard (hash blocklist, machine paths, em dash and en dash) and CI runs it. README states the npm floor, the Node 20.13.0 remediation, and that action tag v1.5.3 installs package 1.5.2.
+- The drift check also pins the three `IG_TAG_SCANNER_*` assignment lines and the Node 20.13.0 remediation printf. The co-author test reads the workflow pattern from the executable line, skipping comments, and matches `cursoragent@cursor.com`, `noreply@anthropic.com`, and `[bot]`.
+- Rendered markdown uses ASCII `--` where it used an em dash: drift-guard headings (`Drift guard -- hard block` and the confirm, warning, and trending forms), the session-brief heading, and the generated memory index. Consumers matching those strings need to update, and an on-disk INDEX.md reports stale once after upgrade until it is regenerated.
+- The README version table now shows the no-leading-zero shape the action enforces. The old `^[0-9]+\.[0-9]+\.[0-9]+$` would accept `01.5.3`, which the 1.5.3 action release refuses.
+- **Drift matching is now coverage-based, not any-shared-token.** Matches
+  are three-state: strong (counts toward scope-creep / constraint scores),
+  partial (recorded as possible, score 0), or none. Partial findings never
+  change the exit code. Thresholds `strong_coverage` (default 0.5) and
+  `partial_coverage` (default 0.3) live on `drift.thresholds`. Strong is
+  coverage at or above `strong_coverage` with at least one non-noise
+  evidence token. Path-category tokens count as ordinary evidence.
+  Constraint matches still strip `CONSTRAINT_NOISE_TOKENS`. A slash-joined
+  fragment in an out-of-scope item (`packages/cli`, `docs/`) is strong on
+  its own when a changed path contains those segments consecutively and
+  whole. The same fragment on a constraint counts as one evidence token
+  and then goes through the coverage gate. Bare "X or Y" prohibitions
+  extract as two items, replacing the unsplit sentence, only when the
+  sentence is a prohibition and the remainder after the verb is exactly
+  "A or B" with each side one to three words and no punctuation. Fingerprints
+  of existing strong findings are unchanged. An item that shares only a
+  stopword, constraint-noise token, or a small fraction of its tokens with
+  the changed paths no longer increments the score.
+
+## [1.5.3] - 2026-09-20
+
+### Security
+
+- **The Action's version shape check now refuses leading-zero strings
+  (01.5.3, 1.05.3, 1.5.03).** Those are invalid semver, so npm reads them
+  as a dist-tag rather than a version. The shape check and the pull-request
+  re-match both use the same no-leading-zero pattern the sibling actions
+  already ship.
+
+- **Hardened the GitHub Action's install step, matching the standard the
+  three sibling actions (conductor, dep-guard, vault-guard) already enforce.**
+  The install step now runs `npm install -g --ignore-scripts`, so a package
+  in the resolved tree can no longer run arbitrary code on the runner that
+  holds the job's token. It writes a synthetic root manifest at
+  `$npm_config_prefix/lib/package.json` naming the installed package and
+  version, without which `npm audit signatures` walks the tree's edges out,
+  finds no edge to the gate itself, and silently skips checking it. It then
+  runs `npm audit signatures` from inside that manifest directory, and
+  refuses to proceed on an npm client older than 10.5.2, which reports a
+  clean install of these packages as tampered with because its own bundled
+  signing keys are stale.
+- **Added a pull-request backward-pin rule to the `version` input.** On a
+  `pull_request` event, GitHub runs the workflow file from the pull request's
+  own head, so nothing previously stopped a pull request from pinning
+  `version` to a gate older than the one the action tag ships, and being
+  judged by whatever rules that older gate happened to enforce. The validate
+  step now refuses a `version` below the tag's own gate (`IG_TAG_SCANNER`, currently
+  1.5.2) on a pull request only, naming both versions and the remedy.
+  Pinning forward is still accepted, on the rule's unenforced assumption that
+  a newer gate is at least as strict.
+
+### Tests
+
+- Added a characterization test pinning that `checkGate` with `requireFrozen:
+  false` and no contract found returns status ok, exit code 0. This is
+  intended advisory behavior (a missing contract must not block when the
+  caller did not ask for a hard gate) and is indistinguishable from a
+  repository that has simply not adopted intent-guard yet, which is why no
+  could-not-run check for a misrooted scan can be added in this mode.
+
+## [1.5.2] - 2026-09-18
+
+Patch bump on all four packages. It fixes one regression that 1.5.1 shipped:
+`check`, `report` and `drift` refused an explicitly empty `--paths` or
+`--signals`, which broke every caller that states an empty change set that way.
+
+### Fixed
+
+- **`--paths ""` and `--signals ""` are the empty list again, not a missing
+  value.** 1.5.1 made every CLI refuse a known value flag that arrived without
+  its value, which is right for a scalar, but the list-taking arms tested the
+  next argument for truthiness. An explicit empty string is falsy, so it fell
+  out of its own arm into the missing-value arm and the command answered
+  `error: option '--paths' requires a value` plus the whole usage screen, exit
+  1, no report. 1.5.0 dropped both tokens in silence, so the same command had
+  worked by accident.
+
+  The caller this broke is a pull-request runner. The umbrella that runs this
+  gate builds the path list from `git diff --name-only base...HEAD` and passes
+  `--paths ""` when that diff is empty, deliberately, so that the empty set is
+  STATED rather than left for the gate to fill in from whatever else it can
+  see. On 1.5.1 that run printed usage text and no JSON, the umbrella read it
+  as could-not-run, and the pull request went red over a flag rather than over
+  the change.
+
+  From 1.5.2 an empty string after a list flag is a value meaning zero entries.
+  Nothing after the flag, or another flag after it, is still the missing value
+  1.5.1 set out to catch, and still exits 1 with the same sentence.
+
+- **A list flag no longer swallows the flag that follows it.** The same
+  truthiness test accepted `--paths --json`, took `--json` as the path list,
+  and judged a path literally named `--json` while printing human output to a
+  caller waiting for JSON. A token beginning with a dash is now a missing
+  value, so that command is refused.
+
+  Unchanged on purpose: scalar value flags. An empty `--project`, `--message`,
+  `--previous-contract` or `--contract` is still a missing value, because there
+  is no such thing as an empty project root, and `check --message --help` still
+  scores the literal text `--help`.
+
+## [1.5.1] - 2026-09-18
+
+Patch bump on all four packages. It carries the two flag-parsing fixes merged
+as #80 and #81: every CLI parser now refuses an argument it does not recognise
+instead of dropping it in silence, which closes a fail-open where a mistyped
+`--trust-base` left pull-request mode off and the gate reported a pass, and a
+`hook install --with-vault-guard` that installed a pre-commit hook with no
+secrets scan in it while exiting 0.
+
+### Fixed
+
+- **A mistyped flag is refused instead of silently ignored, on `check`,
+  `report` and `drift`.** The argv loops were an if/else-if chain with no
+  trailing `else`, so an unrecognised argument was dropped without a word. That
+  turned a typo into a **quieter run** rather than an error: `--trust-bse
+  origin/main` left pull-request mode off, so the gate read its control inputs
+  from the head instead of the base ref, scored against whatever thresholds the
+  head carried, and reported a pass -- while the workflow that asked for
+  pull-request mode looked like it had got it.
+
+  The cost is measurable on one of this repo's own fixtures: the same `drift`
+  run answers `hard_block` with `--trust-base` and `proceed` without it. A typo
+  silently bought the second answer.
+
+  A bare word is refused for the same reason -- `intent-guard check src/foo.ts`
+  looked like it checked that path and checked nothing, because paths arrive
+  through `--paths`. `--base` and `--trust-base` already refused a *missing*
+  value, so the parser had a refusal path and simply never reached it for an
+  unknown name. The message now names the offending argument.
+
+  Found while auditing a vault-guard defect of the same family and the opposite
+  direction: that one exited 1 on an unknown option and was reported as a
+  secrets finding, failing closed and loudly. This one failed open and said
+  nothing.
+
+- **`hook install` no longer installs a pre-commit hook with the secrets scan
+  silently missing.** This is the security-relevant one in the sweep, and it is
+  the reason the sweep happened rather than being filed as polish.
+  `--with-vault-guard` pairs the generated hook with a `vault-guard scan
+  --staged`. Mistyped, the flag was dropped without a word and the install
+  still SUCCEEDED, exit 0, printing `installed: true`. What landed was a hook
+  with no secrets scanning in it, while the user had every reason to believe
+  they had just installed secrets scanning, so the next commit carrying
+  credentials sails through a gate they think is armed. It cannot change a CI
+  verdict the way `check` and `drift` can, which is why it was out of scope for
+  the fix above, but a control that goes missing quietly is a downgrade
+  wherever it sits.
+
+- **The same refusal on the remaining flag-parsing commands: `brief`,
+  `correct`, `doctor`, `extract`, `freeze`, `index`, `init`, `pivot`, `resume`
+  and `rules audit`.** These are UX rather than security or gate correctness:
+  the worst case is a command that runs with one flag's effect missing and says
+  nothing, such as a mistyped `--json` printing markdown at a caller parsing
+  JSON, a mistyped `--write` on `index` printing the index and writing nothing
+  while exiting 0, or a mistyped `--project` on `init` scaffolding into the
+  current directory instead of the one named. The parser shape was identical to
+  the three above, so the fix is identical, and leaving ten of them behind
+  would have left the same class half-closed.
+
+  `import-spec` already refused an unknown argument; it just never said which
+  one, and now it does.
+
+  **`coach` is deliberately left as it was.** Everything after that command is
+  the prompt text being scored, so there is no flag position to guard past the
+  first token and a refusal there would reject the ordinary case of scoring a
+  sentence. The two commands that take a word before their flags, `hook
+  install` and `rules audit`, take that word off the front before the flag loop
+  runs, so the refusal only ever sees flag-position tokens and cannot swallow a
+  subcommand.
+
+- **A documented flag that arrived without its value now says so, instead of
+  being reported as a flag that does not exist.** Every value-taking arm in
+  these parsers is shaped `arg === "--reason" && argv[i + 1]`, so a flag spelled
+  correctly with nothing after it, or with an empty string after it, fell out of
+  its own arm and into the refusal above: `intent-guard pivot --change x
+  --reason ""` answered `unknown option '--reason'` about a flag printed a few
+  lines lower in its own usage text, and sent the reader hunting a spelling
+  mistake that was not there. All sixteen commands now answer `option
+  '--reason' requires a value`, still exit 1, and the sentence is identical on
+  every one of them.
+
+- **Three ways this sweep changes what a published CLI does.** Each replaces a
+  silent drop with exit 1, so anything scripted against 1.5.0 or earlier can
+  see it:
+
+  1. A known flag with a missing or empty value exits 1 where several of these
+     commands used to exit 0 with the flag dropped. `--project ""` fell through
+     to the default of `.` and ran against the current directory instead of the
+     one the caller named; `pivot --reason ""` recorded a pivot with no reason
+     on it.
+  2. The `--flag=value` form, which no parser here has ever supported, exits 1
+     instead of being dropped. This is the improvement of the three:
+     `intent-guard init --project=/elsewhere` used to scaffold `.intent-guard/`
+     into the current directory and report success.
+  3. `hook install` takes the word `install` in first position only.
+     `intent-guard hook --project . install` is now refused. No documentation
+     ever wrote it that way, and the word is taken off the front before the
+     flag loop runs, which is what keeps the loop from swallowing it.
+
+  Unchanged on purpose: `intent-guard check --message --help` still scores the
+  literal text `--help`, because that is a value the parser accepts rather than
+  a missing one, and `--base` and `--trust-base` keep their own refusal of a
+  value beginning with `--`.
+
+- **The GitHub Actions samples no longer hand the gate an empty `--paths`.**
+  Both samples build the path list from a `git diff` and passed the result
+  straight to `check --paths "$CHANGED"`. On a run whose diff is empty that is
+  `--paths ""`, which the gate now refuses, so the check would go red with a
+  message about a flag rather than about the change under review. Both samples
+  now skip the flag when the list is empty, the way
+  `integrations/hooks/conductor-stop-check.sh` already did.
+
+- **The two quickstart blocks in the README ran nothing.** Every invocation in
+  them was written `pnpm intent-guard --doctor --project .`, which answers
+  `Unknown intent-guard command: --doctor` and exits 1. The working form, the
+  one `docs/cli-reference.md` uses, is `pnpm intent-guard -- doctor
+  --project .`. Pre-existing rot rather than anything this sweep introduced,
+  but it is the front page.
+
 ## [1.5.0] - 2026-09-11
 
 Minor bump on all four packages. **The rule: a repository should not have to
@@ -528,7 +755,7 @@ working once its hooks and imports point at the new names.
 
 ### Added
 
-- **`pnpm dogfood:claude-hooks`** — repeatable Claude Code lifecycle fixture
+- **`pnpm dogfood:claude-hooks`** -- repeatable Claude Code lifecycle fixture
   (settings sample + SessionStart brief + Stop-check block/pass + shared Git
   gate). Validation note:
   [docs/validation/claude-hook-dogfood-2026-07-21.md](./docs/validation/claude-hook-dogfood-2026-07-21.md).
@@ -548,7 +775,7 @@ working once its hooks and imports point at the new names.
 
 ### Added
 
-- **`pnpm dogfood:cursor-hooks`** — repeatable Cursor integration fixture
+- **`pnpm dogfood:cursor-hooks`** -- repeatable Cursor integration fixture
   (project rule + `hook install` + out-of-scope block / in-scope commit).
   Validation note: [docs/validation/cursor-hook-dogfood-2026-07-21.md](./docs/validation/cursor-hook-dogfood-2026-07-21.md).
 
@@ -813,11 +1040,11 @@ breaking changes require a major version bump.
   agent cannot self-approve. `isContractFrozen` now requires the approval
   record (not just `frozen_by: user`), closing the "hard gate" loophole.
 
-- **Phase 3a — Correction Log + Session Brief.** `correction_log` on the Intent
+- **Phase 3a -- Correction Log + Session Brief.** `correction_log` on the Intent
   Contract (schema + types) captures agent mistakes the user corrected as
   durable rules. `conductor-correct` records them (pending by default;
   `--acknowledge` to confirm, `--promote` to mirror into `constraints[]` as a
-  `user-correction` rule the drift scorer enforces — off by default).
+  `user-correction` rule the drift scorer enforces -- off by default).
   `conductor-brief` emits the minimal correct-methodology context (intent,
   scope, AC, constraints, acknowledged corrections, no failed code) to
   re-inject after a context reset. New `capture-correction` skill. Conservative
@@ -828,12 +1055,12 @@ breaking changes require a major version bump.
   tables, links, and code fences (real AGENTS.md: 12 bogus rules → 4 real ones).
   Resolves validation finding #1.
 
-- `conductor-check` CLI + `checkGate()` — a real enforcement gate that exits
+- `conductor-check` CLI + `checkGate()` -- a real enforcement gate that exits
   non-zero when no frozen contract exists or staged changes drift past a
   blocking threshold (vs. advisory SKILL.md). Sample git pre-commit hook in
   `integrations/git-hooks/pre-commit.sample`.
-- `packages/core/src/tokenize.ts` — generic, domain-agnostic token matching.
-- `packages/skill/tests/cli.test.ts` — integration tests for all five CLIs
+- `packages/core/src/tokenize.ts` -- generic, domain-agnostic token matching.
+- `packages/skill/tests/cli.test.ts` -- integration tests for all five CLIs
   (previously zero coverage on the skill package).
 - Drift generality tests (`packages/core/tests/drift-generality.test.ts`) on a
   novel contract the scorer was never tuned against.
@@ -875,12 +1102,12 @@ breaking changes require a major version bump.
 
 ### Added
 
-- `@vaultcompass/conductor-skill` — Superpowers skills (`intent-contract`, `prompt-coach`, `drift-guard`)
+- `@vaultcompass/conductor-skill` -- Superpowers skills (`intent-contract`, `prompt-coach`, `drift-guard`)
 - Helper CLIs: `conductor-coach`, `conductor-extract`, `conductor-drift`, `conductor-init`
 - Root scripts: `pnpm conductor:coach`, `conductor:extract`, `conductor:drift`, `conductor:init`, `conductor:install-skills`
 - Core runtime: `extract.ts`, `constraints.ts` (incl. `.cursor/rules`), `config.ts`, `init.ts`, `drift-log.ts`
-- `.conductor/` directory spec — `docs/schemas/directory-layout.md`
-- Phase 2 validation retrospective — `docs/validation/phase2-retrospective.md`
+- `.conductor/` directory spec -- `docs/schemas/directory-layout.md`
+- Phase 2 validation retrospective -- `docs/validation/phase2-retrospective.md`
 - Example contract `examples/intent-contracts/conductor-phase2.yaml`
 - `integrations/superpowers/install-skills.sh`
 
@@ -896,8 +1123,8 @@ breaking changes require a major version bump.
 
 ### Added
 
-- `@vaultcompass/conductor-schema` package — Intent Contract JSON Schema v1.0.0 with Ajv validation
-- `@vaultcompass/conductor-core` package — prompt coach and drift scoring engines
+- `@vaultcompass/conductor-schema` package -- Intent Contract JSON Schema v1.0.0 with Ajv validation
+- `@vaultcompass/conductor-core` package -- prompt coach and drift scoring engines
 - 5 example intent contracts in `examples/intent-contracts/`
 - sample desktop app retrospective exit gate (drift score 83)
 - Phase 1 implementation plan (`docs/superpowers/plans/2026-06-17-conductor-phase1.md`)
@@ -909,4 +1136,4 @@ breaking changes require a major version bump.
 
 ## [0.0.0] - 2026-06-17
 
-- Repository initialized — design phase only
+- Repository initialized -- design phase only

@@ -4,13 +4,21 @@ import {
   checkGate,
   crossSessionDrift,
   formatDriftMessage,
+  loadConfig,
   loadTrustedControls,
   readArchivedContract,
   readArchivedContractAtRef,
   readContract,
 } from "@vaultcompass/intent-guard-core";
 import { collectChangedPaths } from "./changed-paths.js";
-import { isHelpFlag, isVersionFlag, printUsage, printVersion } from "./usage.js";
+import {
+  isHelpFlag,
+  isVersionFlag,
+  listValueAt,
+  missingValue,
+  printUsage,
+  printVersion,
+} from "./usage.js";
 
 const USAGE = `Usage: intent-guard check [flags]
 
@@ -43,10 +51,27 @@ and a contract change that also grants itself a new approval is refused. It
 fails closed the same way: a ref that will not resolve exits 2.`;
 
 // A usage error is not a help request: it goes to stderr and exits non-zero.
-function badUsage(): never {
+// The offending argument is named when there is one, because "here is the
+// usage" leaves the reader to diff their command against it by eye.
+function badUsage(reason?: string): never {
+  if (reason) console.error(`error: ${reason}`);
   console.error(USAGE);
   process.exit(1);
 }
+
+// The flags that take a value and drop into the trailing arm when it is
+// missing. The scalar ones are parsed by the `&& argv[i + 1]` arms below; the
+// list ones use listValueAt, which accepts an empty string and refuses a
+// following flag. --base and --trust-base are deliberately absent: they check
+// their own value and answer for themselves, and listing them here would
+// change what they accept.
+const VALUE_FLAGS = new Set([
+  "--project",
+  "--paths",
+  "--signals",
+  "--message",
+  "--previous-contract",
+]);
 
 function parseArgs(argv: string[]) {
   let projectRoot = ".";
@@ -67,9 +92,9 @@ function parseArgs(argv: string[]) {
     const arg = argv[i];
     if (arg === "--project" && argv[i + 1]) {
       projectRoot = argv[++i];
-    } else if (arg === "--paths" && argv[i + 1]) {
+    } else if (arg === "--paths" && listValueAt(argv, i) !== undefined) {
       paths.push(...argv[++i].split(",").filter(Boolean));
-    } else if (arg === "--signals" && argv[i + 1]) {
+    } else if (arg === "--signals" && listValueAt(argv, i) !== undefined) {
       signals.push(...argv[++i].split(",").filter(Boolean));
     } else if (arg === "--message" && argv[i + 1]) {
       userMessage = argv[++i];
@@ -100,6 +125,36 @@ function parseArgs(argv: string[]) {
       help = true;
     } else if (isVersionFlag(arg)) {
       version = true;
+    } else if (VALUE_FLAGS.has(arg)) {
+      // A known flag that arrived without its value. It has to be answered
+      // before the arm below, which would otherwise report a flag printed in
+      // this command's own usage text as one that does not exist.
+      //
+      // WITHOUT its value means nothing after it, or the next flag after it.
+      // It does not mean `--paths ""`. That is the case that reaches CI, and
+      // it is a VALUE: a workflow building the path list from a diff hands
+      // over an empty string whenever the diff is empty, and it is saying the
+      // change touched nothing rather than forgetting to say anything. It is
+      // accepted above as the empty set. 1.5.1 refused it here and broke every
+      // caller that states an empty diff that way.
+      badUsage(missingValue(arg));
+    } else {
+      // ANYTHING UNRECOGNISED IS REFUSED, and this arm is the point of the
+      // whole chain rather than tidiness at the end of it.
+      //
+      // Without it the loop dropped an unknown argument silently, which turned
+      // a typo into a QUIETER RUN instead of an error. `--trust-bse origin/main`
+      // left trustBase empty, so the gate read its control inputs from the head
+      // rather than from the base ref, scored against whatever thresholds the
+      // head carried, and reported a pass -- while the workflow that asked for
+      // pull-request mode looked like it had got it. A fail-open, and the
+      // measurements in trust-base.test.ts show the same run answering
+      // hard_block with the flag and proceed without it.
+      //
+      // A bare word is refused for the same reason. `intent-guard check
+      // src/foo.ts` looks like it checks that path and checks nothing, because
+      // paths arrive through `--paths`.
+      badUsage(`unknown option '${arg}'`);
     }
   }
 
@@ -147,22 +202,34 @@ const crossSession =
         // Both sides from the same ref as the gate used. Comparing a base
         // archive against a head contract would score the drift of the
         // proposal rather than of the change under judgment.
-        const previous = args.trustBase
+        const trustBase = args.trustBase;
+        const trusted = trustBase
+          ? loadTrustedControls(args.projectRoot, trustBase)
+          : null;
+        const previous = trustBase
           ? readArchivedContractAtRef(
               args.projectRoot,
-              args.trustBase,
+              trustBase,
               args.previousContract,
             )
           : readArchivedContract(args.projectRoot, args.previousContract);
-        const current = args.trustBase
-          ? loadTrustedControls(args.projectRoot, args.trustBase).contract
-          : readContract(args.projectRoot);
+        const current = trusted ? trusted.contract : readContract(args.projectRoot);
         if (!previous || !current) return null;
-        return crossSessionDrift(previous, current, {
-          changedPaths,
-          signals: args.signals,
-          userMessage: args.userMessage || undefined,
-        });
+        const config = trusted === null ? loadConfig(args.projectRoot) : trusted.config;
+        return crossSessionDrift(
+          previous,
+          current,
+          {
+            changedPaths,
+            signals: args.signals,
+            userMessage: args.userMessage || undefined,
+          },
+          {
+            thresholds: config.drift.thresholds,
+            hard_block_on_critical_constraints:
+              config.drift.hard_block_on_critical_constraints,
+          },
+        );
       })()
     : null;
 

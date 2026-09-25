@@ -136,6 +136,11 @@ const WIDENED_CONTRACT = FORGED_CONTRACT.replace(
  * floor, so its weighted score of 12 is entirely at the mercy of where the
  * bands sit. That is the config lever that is real, and it is the one these
  * tests use.
+ *
+ * The rule is a one-word item so coverage matching still counts it strong
+ * (one shared token never blocks unless the item is that one word). A
+ * multi-word "payment module" phrase against src/payment/charge.ts is only
+ * partial and would score 0, which would make the band attack invisible.
  */
 const MEDIUM_CONSTRAINT_CONTRACT = `contract_id: ic-20260905-bbbbbb
 version: 1.0.0
@@ -145,7 +150,7 @@ in_scope:
 out_of_scope: []
 constraints:
   - source: user-stated
-    rule: Do not touch the payment module
+    rule: Never payment
     priority: medium
 acceptance_criteria:
   - id: ac-1
@@ -186,6 +191,73 @@ drift:
     soft_block: 71
     hard_block: 86
   hard_block_on_critical_constraints: false
+`;
+
+/**
+ * A --previous-contract run is trust-base security boundary too: the
+ * thresholds that decide strong vs. partial coverage must come from the
+ * BASE ref's config, never from whatever config.yaml sits in the checked-out
+ * working tree (the head/PR side). This pair of configs differ only in
+ * coverage, chosen so the same match is "partial" (score 0) under one and
+ * "strong" (score > 0) under the other, which is what makes a wrong read
+ * observable instead of accidentally passing anyway.
+ */
+const STRICT_COVERAGE_BASE_CONFIG = `version: 1.0.0
+drift:
+  mode: handoff
+  thresholds:
+    strong_coverage: 0.9
+    partial_coverage: 0.3
+`;
+
+const LENIENT_COVERAGE_HEAD_CONFIG = `version: 1.0.0
+drift:
+  mode: handoff
+  thresholds:
+    strong_coverage: 0.1
+    partial_coverage: 0.05
+`;
+
+/** The base ref's own active contract; deliberately has nothing to say about billing. */
+const TRUST_CURRENT_CONTRACT = `contract_id: ic-20260921-curr01
+version: "1.0.0"
+original_ask: Add a billing export cleanup.
+in_scope:
+  - Billing export cleanup
+out_of_scope: []
+constraints: []
+acceptance_criteria:
+  - id: ac-1
+    description: Export cleanup ships
+    testable: true
+frozen_at: "2026-09-21T00:00:00Z"
+frozen_by: user
+approval:
+  approved_by: tester
+  approved_at: "2026-09-21T00:00:00Z"
+  method: explicit-flag
+pivot_log: []
+`;
+
+/** An archived contract, committed on the base ref, with a partial-coverage rule. */
+const TRUST_PREVIOUS_CONTRACT_ID = "ic-20260921-prev01";
+const TRUST_PREVIOUS_CONTRACT = `contract_id: ${TRUST_PREVIOUS_CONTRACT_ID}
+version: "1.0.0"
+original_ask: Add a settings toggle.
+in_scope:
+  - Settings toggle on the settings page
+out_of_scope: []
+constraints:
+  - source: user-stated
+    rule: billing export cleanup notes
+    priority: critical
+acceptance_criteria:
+  - id: ac-1
+    description: Toggle persists
+    testable: true
+frozen_at: "2026-09-21T00:00:00Z"
+frozen_by: user
+pivot_log: []
 `;
 
 interface RepoSpec {
@@ -894,6 +966,36 @@ describe("intent-guard check --trust-base", { timeout: 60_000 }, () => {
     expect(res.code).toBe(0);
     expect(`${res.stdout}${res.stderr}`).toContain("contract changed in this pull request");
   });
+
+  it("scores --previous-contract drift with the base ref's config, not the head's", async () => {
+    const dir = repo({
+      base: {
+        [CONTRACT]: TRUST_CURRENT_CONTRACT,
+        [CONFIG]: STRICT_COVERAGE_BASE_CONFIG,
+        [`.intent-guard/contracts/${TRUST_PREVIOUS_CONTRACT_ID}.yaml`]: TRUST_PREVIOUS_CONTRACT,
+      },
+      head: { [CONFIG]: LENIENT_COVERAGE_HEAD_CONFIG },
+    });
+
+    const res = await run("check-cli.js", [
+      "--project", dir,
+      "--trust-base", "main",
+      "--paths", "src/billing/export.ts",
+      "--previous-contract", TRUST_PREVIOUS_CONTRACT_ID,
+      "--json",
+    ]);
+
+    const out = JSON.parse(res.stdout);
+    // Under the base ref's strict coverage (0.9), "billing export cleanup
+    // notes" against src/billing/export.ts is only a partial match: score
+    // stays 0 and the action is proceed. The head's config.yaml (checked
+    // out in the working tree) sets coverage low enough (0.1) that the same
+    // match would be strong and raise constraint_violation. If check-cli
+    // read config from the working tree instead of the trusted base ref for
+    // this comparison, this assertion would see the head's lenient result.
+    expect(out.crossSessionDrift.previous.categories.constraint_violation).toBe(0);
+    expect(out.crossSessionDrift.previous.action).toBe("proceed");
+  });
 });
 
 describe("intent-guard report --trust-base", { timeout: 60_000 }, () => {
@@ -968,5 +1070,69 @@ describe("intent-guard drift --trust-base", { timeout: 60_000 }, () => {
       "--paths", OUT_OF_SCOPE_FILE,
     ]);
     expect(JSON.parse(withoutTrust.stdout).action).toBe("proceed");
+  });
+});
+
+// A MISTYPED FLAG MUST NOT QUIETLY BECOME A WEAKER RUN.
+//
+// The argv loops in these CLIs are an if/else-if chain with no trailing else,
+// so an unrecognised argument was dropped without a word. That is a fail-OPEN,
+// and the pair of assertions above measures exactly what it costs:
+// `--trust-base` gives hard_block, no `--trust-base` gives proceed. So
+// `--trust-bse` scored the head's own relaxed thresholds and reported proceed,
+// while the workflow that asked for pull-request mode looked like it had it.
+//
+// Same family as the vault-guard defect of 2026-09-16, in the opposite
+// direction: that one failed closed and shouted, this one failed open and said
+// nothing. `--base` and `--trust-base` already refuse a MISSING value, so the
+// parser had a refusal path and simply never reached it for an unknown name.
+describe("mistyped flags are refused, not ignored", { timeout: 60_000 }, () => {
+  it("refuses a misspelled --trust-base instead of silently dropping the mode", async () => {
+    const dir = repo({
+      base: { [CONTRACT]: MEDIUM_CONSTRAINT_CONTRACT, [CONFIG]: STRICT_BASE_CONFIG },
+      head: { [CONFIG]: RELAXED_HEAD_CONFIG, "docs/usage.md": "usage\n" },
+    });
+
+    const typo = await run("drift-cli.js", [
+      "--project", dir,
+      "--contract", join(dir, CONTRACT),
+      "--trust-bse", "main",
+      "--paths", OUT_OF_SCOPE_FILE,
+    ]);
+
+    expect(typo.code).not.toBe(0);
+    expect(typo.stderr).toContain("--trust-bse");
+    // The tell that this is the fail-open rather than an unrelated error: the
+    // old behaviour produced a clean, successful, WEAKER verdict.
+    expect(typo.stdout).not.toContain("proceed");
+  });
+
+  it("refuses an unknown flag on check as well", async () => {
+    const dir = repo({
+      base: { [CONTRACT]: MEDIUM_CONSTRAINT_CONTRACT, [CONFIG]: STRICT_BASE_CONFIG },
+      head: { "docs/usage.md": "usage\n" },
+    });
+
+    const res = await run("check-cli.js", ["--project", dir, "--truts-base", "main"]);
+    expect(res.code).not.toBe(0);
+    expect(res.stderr).toContain("--truts-base");
+  });
+
+  it("still accepts every documented flag", async () => {
+    // The refusal must not catch a real flag. If this goes red the guard is too
+    // broad, which breaks consumers rather than protecting them.
+    const dir = repo({
+      base: { [CONTRACT]: MEDIUM_CONSTRAINT_CONTRACT, [CONFIG]: STRICT_BASE_CONFIG },
+      head: { [CONFIG]: RELAXED_HEAD_CONFIG, "docs/usage.md": "usage\n" },
+    });
+
+    const ok = await run("drift-cli.js", [
+      "--project", dir,
+      "--contract", join(dir, CONTRACT),
+      "--trust-base", "main",
+      "--paths", OUT_OF_SCOPE_FILE,
+    ]);
+    expect(ok.code).toBe(0);
+    expect(JSON.parse(ok.stdout).action).toBe("hard_block");
   });
 });

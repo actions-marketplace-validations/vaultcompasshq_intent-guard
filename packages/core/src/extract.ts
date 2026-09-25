@@ -21,7 +21,7 @@ export function generateContractId(date = new Date()): string {
 }
 
 // A '.', '!' or '?' terminates a sentence only when followed by whitespace or
-// end of input — except a '.' that closes a simple filename extension (e.g.
+// end of input -- except a '.' that closes a simple filename extension (e.g.
 // ".ts.", ".yaml.") before the next sentence. Compound extensions (".test.ts.",
 // ".spec.tsx.", ".d.ts.") still end the sentence at the final dot.
 const SIMPLE_FILE_EXTENSION_SUFFIX = /\.\w{1,8}$/;
@@ -265,14 +265,50 @@ function parseActionClauses(text: string): ParsedClause {
 
 // A comma-separated fragment that itself starts a new "and/or do not …"
 // clause is an independent prohibition, not a bare object of the outer
-// verb — gluing the outer prefix onto it fabricates text that never
+// verb -- gluing the outer prefix onto it fabricates text that never
 // appeared in the input (e.g. "do not modify do not add new agent
 // capabilities").
 const NEW_CLAUSE_PROHIBITION_RE =
   /^(?:and|or)\s+(do not|don't|must not|should not|shall not|cannot|can't|never|avoid|no)\s+(.+)$/i;
 
-function expandProhibitionLists(text: string): string[] {
+function sentenceContaining(text: string, index: number): string {
+  let start = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (!isSentenceTerminatorAt(text, i)) continue;
+    if (index <= i) return text.slice(start, i + 1);
+    start = i + 1;
+  }
+  return text.slice(start);
+}
+
+function isProhibitionSentence(sentence: string): boolean {
+  const trimmed = sentence.trim();
+  if (isAcceptanceCriterionClause(trimmed)) return false;
+  return isLeadingProhibitionClause(trimmed) || isProhibitionClause(trimmed);
+}
+
+/**
+ * A bare "A or B" after the prohibition verb. Each side is 1 to 3 words,
+ * with no punctuation, parentheses, or "either". "without" is a modifier,
+ * not a bare object, so "without review or approval" is not this shape.
+ * Returns null when the split must not happen, including when either side
+ * would be dropped by the length filter.
+ */
+function bareOrSides(rest: string): [string, string] | null {
+  const trimmed = rest.trim();
+  if (/\b(either|without)\b/i.test(trimmed)) return null;
+  if (!/^[A-Za-z0-9]+(?:\s+[A-Za-z0-9]+){0,2}\s+or\s+[A-Za-z0-9]+(?:\s+[A-Za-z0-9]+){0,2}$/i.test(trimmed)) {
+    return null;
+  }
+  const [left, right] = trimmed.split(/\s+or\s+/i);
+  if (!left || !right) return null;
+  if (normalizeItem(left).length < 5 || normalizeItem(right).length < 5) return null;
+  return [left, right];
+}
+
+function expandProhibitionLists(text: string): { items: string[]; replaced: Set<string> } {
   const items: string[] = [];
+  const replaced = new Set<string>();
   const pattern =
     /\b(do not|don't|must not|should not|shall not|cannot|can't|never|avoid|no)\s+([a-z]+)\s+([^.!?]{3,200})/gi;
 
@@ -280,9 +316,24 @@ function expandProhibitionLists(text: string): string[] {
     const prefix = match[1].replace(/\s+/g, " ");
     const verb = match[2];
     const rest = match[3];
-    if (!rest.includes(",")) continue;
+    const hasCommaList = rest.includes(",");
+    const sentence = sentenceContaining(text, match.index ?? 0);
+    const orSides =
+      !hasCommaList && isProhibitionSentence(sentence) ? bareOrSides(rest) : null;
+    if (!hasCommaList && !orSides) continue;
 
-    for (const part of rest.split(",")) {
+    if (orSides) {
+      for (const side of orSides) {
+        items.push(`${prefix} ${verb} ${normalizeItem(side)}`);
+      }
+      replaced.add(normalizeItem(`${prefix} ${verb} ${rest}`).toLowerCase());
+      replaced.add(normalizeItem(match[0]).toLowerCase());
+      replaced.add(normalizeItem(sentence).toLowerCase());
+      continue;
+    }
+
+    const parts = rest.split(",");
+    for (const part of parts) {
       const trimmedPart = part.trim();
       const newClause = trimmedPart.match(NEW_CLAUSE_PROHIBITION_RE);
       if (newClause) {
@@ -297,7 +348,7 @@ function expandProhibitionLists(text: string): string[] {
     }
   }
 
-  return items;
+  return { items, replaced };
 }
 
 // A clause carrying its own "Done when …" / "Verify …" / "Acceptance:"
@@ -321,7 +372,7 @@ function extractInScope(text: string): string[] {
   // A multi-clause "X and Y" imperative sentence only needs its *second*
   // clause to contain a recognized action verb to trigger the split (see
   // textClauses). Once split, trust every resulting clause instead of
-  // re-filtering each one through the same curated verb list — otherwise a
+  // re-filtering each one through the same curated verb list -- otherwise a
   // legitimate first clause phrased with an uncommon verb (e.g. "blend")
   // is silently dropped even though the split already proved this is a
   // genuine multi-part imperative sentence.
@@ -356,7 +407,7 @@ function isValidOutOfScopeItem(item: string): boolean {
   );
 }
 
-function extractOutOfScope(text: string): string[] {
+function extractOutOfScope(text: string): { items: string[]; replaced: Set<string> } {
   const tail = String.raw`[\w\s/.\-]{3,200}`;
   const patterns = [
     new RegExp(String.raw`\bdo\s+not\s+([a-z]${tail})`, "gi"),
@@ -373,18 +424,19 @@ function extractOutOfScope(text: string): string[] {
       "gi",
     ),
   ];
-  const items: string[] = [];
-  items.push(...expandProhibitionLists(text));
+  const { items: listed, replaced } = expandProhibitionLists(text);
+  const items: string[] = [...listed];
   // Match within one sentence at a time so a prohibition clause can't run
   // past its own sentence boundary into the next one (e.g. an acceptance
   // criteria "Done when..." clause), and so the capture isn't capped at a
   // fixed small character budget that truncates real-world clauses
-  // mid-word — each sentence is already correctly bounded by
+  // mid-word -- each sentence is already correctly bounded by
   // splitSentences, including filename-extension periods.
   for (const sentence of splitSentences(text)) {
     for (const pattern of patterns) {
       for (const match of sentence.matchAll(pattern)) {
         const item = match[0].trim().replace(/\s+/g, " ");
+        if (replaced.has(normalizeItem(item).toLowerCase())) continue;
         if (item.length >= 5 && item.length <= 200 && isValidOutOfScopeItem(item)) {
           items.push(item);
         }
@@ -392,14 +444,17 @@ function extractOutOfScope(text: string): string[] {
     }
   }
   const unique = uniqueItems(items, 12);
-  return unique
-    .filter((item, index) => {
-      const key = item.toLowerCase();
-      return !unique
-        .slice(0, index)
-        .some((previous) => previous.toLowerCase().includes(key));
-    })
-    .slice(0, 8);
+  return {
+    items: unique
+      .filter((item, index) => {
+        const key = item.toLowerCase();
+        return !unique
+          .slice(0, index)
+          .some((previous) => previous.toLowerCase().includes(key));
+      })
+      .slice(0, 8),
+    replaced,
+  };
 }
 
 function extractAcceptanceCriteria(
@@ -457,8 +512,12 @@ export function draftContract(input: DraftContractInput): IntentContract {
     hasAcceptanceCriteria: /\b(verify|test|should|must|done)\b/i.test(userText),
   });
 
+  const extracted = extractOutOfScope(userText);
+  const embedded = extractEmbeddedProhibitions(userText).filter(
+    (item) => !extracted.replaced.has(item.toLowerCase()),
+  );
   const outOfScope = uniqueItems(
-    [...extractOutOfScope(userText), ...extractEmbeddedProhibitions(userText)],
+    [...extracted.items, ...embedded],
     12,
   ).filter((item, index, unique) => {
     const key = item.toLowerCase();

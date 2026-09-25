@@ -48,7 +48,11 @@ do with this one, so install the scoped name.
 
 Two kinds of finding come out of the gate. The first is drift: the change has
 moved outside what the contract put in scope, into something it put out of
-scope, or across a constraint the contract recorded. The second is the change
+scope, or across a constraint the contract recorded. A constraint finding is
+advisory and leaves the exit code alone when its source is a prose rules file
+(`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, cursor rules); only a `user-stated`
+constraint, or one added with `intent-guard correct --promote`, can block.
+The second is the change
 budget, an optional block on the contract that is evaluated from paths alone,
 offline and without a model: a path matching `protected_paths` is a hard
 block, and a path outside `allowed_paths`, a changed-file count over
@@ -79,7 +83,7 @@ User conversation
 
 ## Status
 
-**Version:** `1.5.0`: stable CLI/API on npm (`@vaultcompass/intent-guard*`); see [docs/release/stability-policy.md](./docs/release/stability-policy.md)  
+**Version:** `1.5.2`: stable CLI/API on npm (`@vaultcompass/intent-guard*`); see [docs/release/stability-policy.md](./docs/release/stability-policy.md)  
 **Repository:** https://github.com/vaultcompasshq/intent-guard (public, MIT)
 
 **Packages:** `packages/schema` · `packages/core` · `packages/skill` · `packages/cli`
@@ -248,16 +252,26 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0        # required: the base branch has to be present
-      - uses: vaultcompasshq/intent-guard@v1.5.0
+      - uses: vaultcompasshq/intent-guard@v1.5.3
 ```
 
-No `version` input, because the default is the version the action shipped with,
-so the tag you pin the action to is the version that judges the pull request.
+No `version` input, because the default is the scanner this action tag shipped
+with. The action tag and the installed package are separate numbers.
+`vaultcompasshq/intent-guard@v1.5.3` installs `@vaultcompass/intent-guard@1.5.2`:
+1.5.3 moved the action and left the packages at 1.5.2. Read the tag as which
+workflow step you pinned, not as which package version gets installed.
 
 `fetch-depth: 0` is not optional on a pull request. Both `--base` and
 `--trust-base` resolve a branch the default shallow checkout does not fetch, and
 without it intent-guard exits 2 and the job fails rather than falling back to
 judging the head against itself.
+
+The install step refuses npm older than **10.5.2**. Below that floor
+`npm audit signatures` reports a clean install of these packages as tampered,
+because the client's own bundled keys are stale. A major-only Node 22 is not
+enough: **Node 22.0.0 ships npm 10.5.1**. Node **20.13.0** and later, and
+22.1.0 and later, carry a usable npm. The step checks the client it actually
+found and names that version when it refuses.
 
 The action installs `@vaultcompass/intent-guard` from the registry into a prefix
 under the runner temp and calls that copy by absolute path. It never runs the
@@ -277,7 +291,7 @@ binary rather than about the change. Run this on `ubuntu-latest` or
 
 | Input | Default | What it does |
 |-------|---------|--------------|
-| `version` | `1.5.0` | Exact version of `@vaultcompass/intent-guard` to install, matching `^[0-9]+\.[0-9]+\.[0-9]+$`. A dist-tag is refused: with one, the program judging a pull request is whichever the registry served that morning. So is anything npm would read as a path rather than a version, such as a value starting with `.` or ending in `.tgz`. |
+| `version` | `1.5.2` | Exact version of `@vaultcompass/intent-guard` to install, matching `^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`. A dist-tag is refused: with one, the program judging a pull request is whichever the registry served that morning. So is anything npm would read as a path rather than a version, such as a value starting with `.` or ending in `.tgz`. |
 | `project` | `.` | Project root, relative to the workspace. No `..`, no absolute path, no leading `-`. |
 | `base` | *(from the event)* | Ref the changed paths are measured against. On a `pull_request` event, `origin/$GITHUB_BASE_REF`. It decides which paths are judged, never where the rules are read from; the action warns on a run that has one and no trust base. |
 | `paths` | *(empty)* | Explicit comma-separated paths instead of, or as well as, `base`. One line: a newline in the value is refused rather than read as another separator. |
@@ -293,8 +307,8 @@ verdict nobody produced.
 
 `exit-code` has a fourth value: **empty**, when the run step never reached its
 output lines, which is what a rejected input or a failed install looks like from
-outside. The job still fails — the report step reads an empty code as
-could-not-run and exits 2 — but a workflow that branches on this output should
+outside. The job still fails -- the report step reads an empty code as
+could-not-run and exits 2 -- but a workflow that branches on this output should
 treat empty as could-not-run too, rather than as a pass it did not get.
 
 Off a `pull_request` event there is no ref to decide `base` from, so set `base`
@@ -317,22 +331,22 @@ which installs and runs all three.
 ```bash
 pnpm install
 pnpm build
-pnpm intent-guard --init --project .
-pnpm intent-guard --doctor --project .
-pnpm intent-guard --extract --project . --text "Add CSV export. Do not add new API endpoints. Verify the file downloads."
-pnpm intent-guard --import-spec --project . --from kiro --spec-dir .kiro/specs/export
-pnpm intent-guard --import-spec --project . --from superpowers   # docs/superpowers spec + plan
-pnpm intent-guard --freeze --project . --approved-by "<name>"
-pnpm intent-guard --check --project . --staged
-pnpm intent-guard --report --project . --staged
-pnpm intent-guard --rules audit --project .
+pnpm intent-guard -- init --project .
+pnpm intent-guard -- doctor --project .
+pnpm intent-guard -- extract --project . --text "Add CSV export. Do not add new API endpoints. Verify the file downloads."
+pnpm intent-guard -- import-spec --project . --from kiro --spec-dir .kiro/specs/export
+pnpm intent-guard -- import-spec --project . --from superpowers   # docs/superpowers spec + plan
+pnpm intent-guard -- freeze --project . --approved-by "<name>"
+pnpm intent-guard -- check --project . --staged
+pnpm intent-guard -- report --project . --staged
+pnpm intent-guard -- rules audit --project .
 ```
 
 ## Development
 
 ```bash
 pnpm install
-pnpm test      # 359 tests (builds first, then schema + core + skill + cli + examples/integrations)
+pnpm test      # 523 tests (builds first, then schema + core + skill + cli + examples/integrations)
 pnpm dogfood:cursor-hooks   # Cursor rule + hook install pass/fail fixture
 pnpm dogfood:claude-hooks   # Claude Code SessionStart/Stop lifecycle fixture
 pnpm build
@@ -353,17 +367,17 @@ warning.
 ### Session lifecycle (CLIs)
 
 ```bash
-pnpm intent-guard --extract --project . --text "the ask"   # 1. draft (unfrozen)
-pnpm intent-guard --import-spec --project . --from auto     # optional spec import
-pnpm intent-guard --freeze  --project . --approved-by me    # 2. approve
-pnpm intent-guard --doctor  --project .                     # 3. diagnose setup
-pnpm intent-guard --check   --project . --staged            # 4. gate (exit 1 = blocked)
-pnpm intent-guard --report  --project . --staged            # PR/CI handoff
-pnpm intent-guard --rules   audit --project .               # project-rule hygiene
-pnpm intent-guard --pivot   --project . --change "..." --acknowledge
-pnpm intent-guard --correct --project . --wrong "..." --right "..." --rule "..." --acknowledge
-pnpm intent-guard --brief   --project .                     # clean re-injectable context
-pnpm intent-guard --resume  --project .                     # brief + recent history
+pnpm intent-guard -- extract --project . --text "the ask"   # 1. draft (unfrozen)
+pnpm intent-guard -- import-spec --project . --from auto    # optional spec import
+pnpm intent-guard -- freeze  --project . --approved-by me   # 2. approve
+pnpm intent-guard -- doctor  --project .                    # 3. diagnose setup
+pnpm intent-guard -- check   --project . --staged           # 4. gate (exit 1 = blocked)
+pnpm intent-guard -- report  --project . --staged           # PR/CI handoff
+pnpm intent-guard -- rules   audit --project .              # project-rule hygiene
+pnpm intent-guard -- pivot   --project . --change "..." --acknowledge
+pnpm intent-guard -- correct --project . --wrong "..." --right "..." --rule "..." --acknowledge
+pnpm intent-guard -- brief   --project .                    # clean re-injectable context
+pnpm intent-guard -- resume  --project .                    # brief + recent history
 ```
 
 Full flags: [docs/cli-reference.md](./docs/cli-reference.md).
@@ -441,7 +455,9 @@ read `.intent-guard/intent-contract.yaml`. The pre-1.3.0 path was
 
 ## Origin
 
-Intent Guard grew out of repeated intent-drift failures in AI-assisted development workflows: vague prompts expanded scope, long sessions lost the original request, and reviews caught implementation quality more reliably than direction. See [docs/brainstorming/01-context-and-problem.md](./docs/brainstorming/01-context-and-problem.md).
+Intent Guard grew out of repeated intent-drift failures in AI-assisted development workflows: vague prompts expanded scope, long sessions lost the original request, and reviews caught implementation quality more reliably than direction.
+
+Adopter feedback is a row in [FINDINGS.md](FINDINGS.md). How to change this repository is in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 

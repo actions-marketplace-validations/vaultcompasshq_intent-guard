@@ -48,12 +48,22 @@ jobs:
       # `check` runs the full gate (drift + change-budget enforcement), matching
       # the pre-commit hook. `drift` is score-only and skips the budget.
       - name: Check intent + budget
+        shell: bash
         env:
           CHANGED: ${{ steps.changed.outputs.paths }}
+        # An empty diff leaves CHANGED empty. From 1.5.2 the gate reads
+        # `--paths ""` as the empty set and runs normally; 1.5.1 refused it
+        # and turned an empty diff into a red check. Running without the flag
+        # says the same thing here and works on every released version, the
+        # way the Stop hook already does, so the branch stays.
         run: |
-          pnpm dlx @vaultcompass/intent-guard@latest check \
-            --project . \
-            --paths "$CHANGED"
+          if [[ -n "$CHANGED" ]]; then
+            pnpm dlx @vaultcompass/intent-guard@latest check \
+              --project . \
+              --paths "$CHANGED"
+          else
+            pnpm dlx @vaultcompass/intent-guard@latest check --project .
+          fi
 
       - name: Check secrets
         run: npx --yes @vaultcompass/vault-guard@latest -- scan . --format text
