@@ -3,8 +3,8 @@ name: drift-guard
 description: >-
   Score drift from the frozen Intent Contract at Superpowers handoff boundaries.
   Use after brainstorming before writing-plans, after writing-plans before
-  test-driven-development, and before verification-before-completion. Warns or
-  soft-blocks based on score; hard-blocks only on critical constraint violations.
+  test-driven-development, and before verification-before-completion. Warns,
+  soft-blocks or hard-blocks based on the drift score alone.
 ---
 
 # Drift Guard
@@ -28,8 +28,15 @@ description: >-
 
 ## Score drift (helper CLI)
 
+Run from the target project's root. It needs `@vaultcompass/intent-guard`
+installed there (`npm install -D @vaultcompass/intent-guard`). `npx
+--no-install` can run an intent-guard it finds on PATH or in a global install
+instead of the project's copy, so a stale version can answer: run `npx
+--no-install @vaultcompass/intent-guard --version` once per session and
+check it matches the version in the project's package.json.
+
 ```bash
-pnpm --filter @vaultcompass/intent-guard-skill exec intent-guard-drift \
+npx --no-install @vaultcompass/intent-guard drift \
   --contract /path/to/project/.intent-guard/intent-contract.yaml \
   --project /path/to/project \
   --paths "src/api/new-route.ts,src/hooks/useWebSocket.ts" \
@@ -37,6 +44,11 @@ pnpm --filter @vaultcompass/intent-guard-skill exec intent-guard-drift \
   --message "actually let's also add notifications" \
   --log
 ```
+
+If the command exits non-zero, prints "npx canceled due to missing
+packages" or "command not found", or prints no JSON, drift did NOT run and
+nothing was scored. Tell the user that, and do not continue past the handoff
+boundary as if the check had passed.
 
 JSON output:
 
@@ -65,9 +77,19 @@ the change in plain words. The scorer subtracts tokens that also appear in
 | 26-50 | Info: drift trending |
 | 51-70 | Warn: show diff vs contract |
 | 71-85 | Soft block: confirm to continue |
-| 86-100 | Hard block on critical constraints |
+| 86-100 | Hard block |
 
-Configurable via `.intent-guard/config.yaml`; see `examples/intent-guard.config.example.yaml`.
+The action comes from the score alone. A critical constraint violation raises
+the score to at least the soft-block band; it is a hard block only when the
+score reaches 86, and a score of 86 or more is a hard block whatever the
+priority of the constraint behind it.
+
+The thresholds are configurable via `.intent-guard/config.yaml`; see
+`examples/intent-guard.config.example.yaml`. The
+`hard_block_on_critical_constraints` setting is deprecated as of 1.13.1 and
+removed in 2.0: it never changed anything, it is still accepted, and setting
+it prints a one-line notice on stderr
+([issue 96](https://github.com/vaultcompasshq/intent-guard/issues/96)).
 
 ## When blocked
 
@@ -95,11 +117,11 @@ Do not mutate frozen fields without a `pivot_log` entry.
 ## Hard enforcement (outside the agent)
 
 A SKILL.md is advisory -- an agent can ignore it. For a gate that *cannot* be
-ignored, use `intent-guard-check`, which exits non-zero when no frozen contract
+ignored, use `intent-guard check`, which exits non-zero when no frozen contract
 exists or staged changes drift past a blocking threshold:
 
 ```bash
-intent-guard-check --project . --staged
+npx --no-install @vaultcompass/intent-guard check --project . --staged
 ```
 
 Install it as a git pre-commit hook with `intent-guard hook install` (add

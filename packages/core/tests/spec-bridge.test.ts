@@ -17,13 +17,14 @@ function tmpProject(): string {
 const SPEC_BODY = [
   "# Online checks design",
   "",
-  "## What this is",
+  // Labelled headings: import-spec reads only labelled sections.
+  "## Scope",
   "",
   "Add an opt-in online registry check to the scanner.",
   "Escalate a low-severity typosquat finding when downloads confirm the asymmetry.",
   "Do not enable the online check by default.",
   "",
-  "## Acceptance",
+  "## Acceptance criteria",
   "",
   "Verify a cached lookup is reused within the cache window.",
   "",
@@ -81,6 +82,7 @@ describe("spec bridge", () => {
       join(specDir, "spec.md"),
       [
         "# Photo albums",
+        "## Requirements",
         "- Build album grouping by date",
         "- Users can drag photos between albums",
         "- Albums must never be nested inside other albums",
@@ -162,6 +164,71 @@ describe("spec bridge", () => {
         expect.stringMatching(/not expose customer payment tokens/i),
       ]),
     );
+  });
+});
+
+describe("spec bridge: heading structure reaches extraction", () => {
+  function kiroProject(files: Record<string, string>): string {
+    const dir = tmpProject();
+    const specDir = join(dir, ".kiro", "specs", "hardening");
+    mkdirSync(specDir, { recursive: true });
+    for (const [name, body] of Object.entries(files)) {
+      writeFileSync(join(specDir, name), body, "utf8");
+    }
+    return dir;
+  }
+
+  it("routes a Kiro Non-goals section to out_of_scope, never to in_scope", () => {
+    const dir = kiroProject({
+      "requirements.md": [
+        "# Requirements",
+        "## Background",
+        "CI runs the build but never npm test or npm run lint.",
+        "### Non-goals",
+        "- Rewriting any backend or the orchestration layer",
+        "- Kubernetes manifests, Helm charts, or a cloud deployment story",
+        "## Requirements",
+        "- Run npm test and npm run lint in CI",
+      ].join("\n"),
+    });
+    const { contract } = importSpecContract(dir, {
+      format: "kiro",
+      specDir: ".kiro/specs/hardening",
+    });
+    const inScope = contract.in_scope.join("\n").toLowerCase();
+    const outOfScope = contract.out_of_scope.join("\n").toLowerCase();
+    expect(outOfScope).toContain("rewriting any backend");
+    expect(outOfScope).toContain("kubernetes manifests");
+    expect(inScope).not.toContain("rewriting any backend");
+    expect(outOfScope).not.toContain("npm test");
+    expect(inScope).toContain("npm test");
+  });
+
+  it("ends a section at the file boundary, so the next file is not swallowed", () => {
+    const dir = kiroProject({
+      "requirements.md": ["# Requirements", "## Out of scope", "- Rate limiting the public API"].join("\n"),
+      // An unclassified bold pseudo-heading changes nothing in extraction, so
+      // it is the file boundary, not this label, that closes Out of scope.
+      "tasks.md": ["**Scope**", "- [ ] Add the auth token check to every route", "- [ ] Write the threat model section"].join("\n"),
+    });
+    const { contract } = importSpecContract(dir, {
+      format: "kiro",
+      specDir: ".kiro/specs/hardening",
+    });
+    expect(contract.out_of_scope.join("\n").toLowerCase()).toContain("rate limiting");
+    expect(contract.in_scope.join("\n").toLowerCase()).toContain("auth token check");
+    expect(contract.out_of_scope.join("\n").toLowerCase()).not.toContain("auth token");
+  });
+
+  it("does not turn the importer's own review reminder into an out_of_scope item", () => {
+    const dir = kiroProject({
+      "requirements.md": ["# Requirements", "- Add the auth token check to every route"].join("\n"),
+    });
+    const { contract } = importSpecContract(dir, {
+      format: "kiro",
+      specDir: ".kiro/specs/hardening",
+    });
+    expect(contract.out_of_scope.join("\n").toLowerCase()).not.toContain("imported contract");
   });
 });
 
@@ -344,6 +411,67 @@ describe("spec bridge: superpowers", () => {
     expect(() => importSpecContract(dir, { format: "superpowers" })).toThrow(
       /Invalid budget block in .*online-checks\.md/,
     );
+  });
+
+  it("rejects a budget block whose protected_paths carry an absolute path and a '..' segment, and names the file", () => {
+    const dir = superpowersProject(
+      "2026-08-16-online-checks-design.md",
+      "2026-08-16-online-checks.md",
+      {
+        plan: [
+          PLAN_BODY,
+          "```yaml",
+          "budget:",
+          "  protected_paths:",
+          '    - "/etc/**"',
+          '    - "../x"',
+          "```",
+          "",
+        ].join("\n"),
+      },
+    );
+
+    expect(() => importSpecContract(dir, { format: "superpowers" })).toThrow(
+      /Invalid budget block in .*online-checks\.md/,
+    );
+    try {
+      importSpecContract(dir, { format: "superpowers" });
+      expect.fail("expected importSpecContract to throw");
+    } catch (error) {
+      const message = (error as Error).message;
+      expect(message).toContain("/etc/**");
+      expect(message).toContain("../x");
+    }
+  });
+
+  it("accepts a budget block whose protected_paths carry a brace group, a character class, and a leading '-'", () => {
+    // These are literal characters to budget.ts's matchesGlob, and real git
+    // paths can contain them (app/[slug]/** is a Next.js/SvelteKit
+    // dynamic-route directory). Only the extract --protected-path flag
+    // rejects them; a value that reached a contract through import-spec, or a
+    // hand edit, is accepted.
+    const dir = superpowersProject(
+      "2026-08-16-online-checks-design.md",
+      "2026-08-16-online-checks.md",
+      {
+        plan: [
+          PLAN_BODY,
+          "```yaml",
+          "budget:",
+          "  protected_paths:",
+          '    - "src/{a,b}/**"',
+          '    - "app/[slug]/**"',
+          '    - "-legacy/**"',
+          "```",
+          "",
+        ].join("\n"),
+      },
+    );
+
+    const imported = importSpecContract(dir, { format: "superpowers" });
+    expect(imported.contract.budget).toEqual({
+      protected_paths: ["src/{a,b}/**", "app/[slug]/**", "-legacy/**"],
+    });
   });
 
   it("rejects a budget fence with duplicate top-level keys", () => {
@@ -596,7 +724,7 @@ describe("spec bridge: superpowers", () => {
         plan: [
           "# Online checks implementation plan",
           "",
-          "## Tasks",
+          "## Scope",
           "",
           "- [ ] Port the registry client into core",
           "",

@@ -2,8 +2,13 @@ import type { IntentContract } from "@vaultcompass/intent-guard-schema";
 import { readContract, isContractFrozen, DEFAULT_CONTRACT_FILE } from "./contract-store.js";
 import { scoreDrift, type DriftSignals, type DriftScore } from "./drift.js";
 import { evaluateBudget, type BudgetResult } from "./budget.js";
-import { loadConfig } from "./config.js";
-import { STATE_DIR } from "./state-dir.js";
+import {
+  describeBudgetPathIssue,
+  validateBudgetPaths,
+  type BudgetPathIssue,
+} from "./budget-paths.js";
+import { CONFIG_FILE, loadConfig } from "./config.js";
+import { LEGACY_STATE_DIR, STATE_DIR } from "./state-dir.js";
 import {
   controlShapeReason,
   loadTrustedControls,
@@ -13,6 +18,16 @@ import {
 } from "./trust-base.js";
 
 export type GateStatus = "ok" | "blocked";
+
+/**
+ * Why a gate with require-frozen off and no contract checked nothing, carried
+ * as `skipReason` on a result whose status is still "ok" (the 2026-11-01
+ * audit's B2). The status stays "ok" in this release because conductor
+ * 0.16.0 reads only "ok" and "blocked"; a distinct status value waits until
+ * the umbrella accepts one.
+ */
+export const NO_CONTRACT_SKIP_REASON =
+  `No ${STATE_DIR}/intent-contract.yaml (or legacy ${LEGACY_STATE_DIR}/intent-contract.yaml) found and require-frozen is off, so there was no contract to check against and nothing was checked.`;
 
 /**
  * What pull-request mode did, carried on the result so a report never has to
@@ -42,6 +57,22 @@ export interface GateResult {
   /** Process exit code: 0 when ok, 1 when blocked. */
   exitCode: 0 | 1;
   reasons: string[];
+  /**
+   * Present only when nothing was checked (require-frozen off and no
+   * contract): why. The status is still "ok". Absent on every other result.
+   */
+  skipReason?: string;
+  /**
+   * Non-blocking notices: present on every result, empty when there is
+   * nothing to warn about. Never affects `status` or `exitCode`. Carries a
+   * deprecation-style notice from the gate itself, such as an already-frozen
+   * contract whose `protected_paths` or `allowed_paths` entry is invalid --
+   * refused at `freeze` and `import-spec` for a NEW contract, but only warned
+   * about here through 1.x so an upgrade never starts blocking on its own
+   * (see docs/release/stability-policy.md's deprecation rule). 2.0.0 turns
+   * this into a blocking reason.
+   */
+  warnings: string[];
   contractFound: boolean;
   contractFrozen: boolean;
   drift?: DriftScore;
@@ -62,6 +93,49 @@ export interface CheckGateOptions {
    * is byte for byte what it was before this option existed.
    */
   trustBase?: string;
+  /**
+   * The ref the changed paths were listed against (`check --base`), when
+   * there was one. Used only to name a missing --trust-base: a run that
+   * judges a pull request's paths but reads the rules from the tree it is
+   * judging lets that pull request loosen its own contract. Never changes
+   * the status or the exit code.
+   */
+  base?: string;
+}
+
+const CONTROL_STATE_DIRS = [STATE_DIR, LEGACY_STATE_DIR] as const;
+
+/**
+ * The changed paths that are control inputs this gate reads: the contract,
+ * config.yaml, or anything under the contracts archive, in the current or
+ * the legacy state directory. Suffix-matched for the same reason as
+ * changedSetNamesContract: git lists paths from the repository root and
+ * --project may point at a subdirectory. Unlike that function this one
+ * requires the state directory in the path, because it only drives a
+ * warning and a bare `intent-contract.yaml` elsewhere is not read by the gate.
+ */
+export function changedControlPaths(changedPaths: string[]): string[] {
+  const underState = (path: string, rel: string): boolean =>
+    CONTROL_STATE_DIRS.some((dir) => {
+      const full = `${dir}/${rel}`;
+      return path === full || path.endsWith(`/${full}`);
+    });
+  const inArchive = (path: string): boolean =>
+    CONTROL_STATE_DIRS.some(
+      (dir) => path.startsWith(`${dir}/contracts/`) || path.includes(`/${dir}/contracts/`),
+    );
+  return changedPaths.filter(
+    (path) =>
+      underState(path, DEFAULT_CONTRACT_FILE) || underState(path, CONFIG_FILE) || inArchive(path),
+  );
+}
+
+/**
+ * The warning for `check --base` without `--trust-base` when the change edits
+ * a control input. Exported so the wording is pinned in one place.
+ */
+export function unanchoredControlWarning(base: string, paths: string[]): string {
+  return `--base ${base} was given without --trust-base, and this change edits ${paths.join(", ")}: the rules for this run were read from the tree being judged, so a change that loosens them is judged by the loosened version. Pass --trust-base ${base} as well, so the contract, config.yaml and the contracts archive are read from the base instead.`;
 }
 
 /**
@@ -103,6 +177,46 @@ export function checkGate(
 
   const config = trusted === null ? loadConfig(projectRoot) : trusted.config;
   const reasons: string[] = [];
+  const warnings: string[] = [];
+
+  // Ordinary mode on a --base run, with a control input in the changed set:
+  // the exact shape that let a pull request loosen its own contract and pass.
+  // Named, never refused, because a push run on a protected branch is a
+  // legitimate place to run --base alone and editing the contract there is
+  // ordinary work.
+  if (trusted === null && options.base) {
+    const edited = changedControlPaths(options.signals?.changedPaths ?? []);
+    if (edited.length > 0) warnings.push(unanchoredControlWarning(options.base, edited));
+  }
+
+  // The head's own budget is never judged -- the base governs this run --
+  // but a defect in what the head proposes is worth naming now: merging it
+  // as-is would freeze (or already has frozen) a contract that enforces
+  // nothing for that entry, and lock every later check after merge. This is
+  // a diagnostic on the proposal line, not a reason, so it never changes the
+  // exit code below.
+  //
+  // Skipped when the head's issues are exactly the base's: an unchanged
+  // defect is not something THIS pull request is proposing, it is inherited,
+  // and it is already named once as a warning (below) whenever the
+  // base itself is invalid. Without this, an untouched bad contract reported
+  // the same entry twice, as a proposal and as a reason, which reads as the
+  // pull request having introduced it.
+  const sameBudgetIssues = (a: BudgetPathIssue[], b: BudgetPathIssue[]): boolean =>
+    a.length === b.length &&
+    a.every(
+      (issue, i) =>
+        issue.rule === b[i].rule && issue.value === b[i].value && issue.reason === b[i].reason,
+    );
+  const headBudgetIssues =
+    trusted !== null && trusted.headContract
+      ? validateBudgetPaths(trusted.headContract.budget)
+      : [];
+  const baseBudgetIssues =
+    trusted !== null && trusted.contract ? validateBudgetPaths(trusted.contract.budget) : [];
+  const headBudgetProposals = sameBudgetIssues(headBudgetIssues, baseBudgetIssues)
+    ? []
+    : headBudgetIssues.map((issue) => `proposed budget invalid: ${describeBudgetPathIssue(issue)}`);
 
   // Present only in pull-request mode, and mutated in exactly one place below.
   const summary: TrustBaseSummary | null =
@@ -110,7 +224,7 @@ export function checkGate(
       ? null
       : {
           ref: trusted.ref,
-          proposals: trusted.proposals,
+          proposals: [...trusted.proposals, ...headBudgetProposals],
           contractChanged: trusted.contractChanged,
           configChanged: trusted.configChanged,
           baseContractFound: trusted.contract !== null || trusted.contractError !== null,
@@ -129,6 +243,7 @@ export function checkGate(
         status: "blocked",
         exitCode: 1,
         reasons: [`Intent contract is invalid: ${(err as Error).message}`],
+        warnings,
         contractFound: true,
         contractFrozen: false,
       };
@@ -140,6 +255,7 @@ export function checkGate(
       status: "blocked" as const,
       exitCode: 1 as const,
       reasons: [`Intent contract is invalid: ${trusted.contractError.message}`],
+      warnings: [],
       contractFound: true,
       contractFrozen: false,
     });
@@ -153,17 +269,24 @@ export function checkGate(
   if (!contractFound) {
     if (requireFrozen) {
       reasons.push(
-        `No ${STATE_DIR}/intent-contract.yaml found. Draft intent with intent-guard-extract, then approve with intent-guard-freeze before implementing.`,
+        `No ${STATE_DIR}/intent-contract.yaml found. Draft intent with intent-guard extract, then approve with intent-guard freeze before implementing.`,
       );
     }
     // First adoption on the branch. The head's contract is a proposal and is
     // already reported as one; it is deliberately NOT called self-approval,
     // because writing a first contract is the normal way to adopt the tool
     // and naming it an attack would teach people to bypass the gate.
+    //
+    // With require-frozen off nothing is scored, since there is nothing to
+    // score against, and the result says so in skipReason. The status stays
+    // ok and the exit code 0, so a consumer reading only ok and blocked
+    // keeps working.
     return withSummary({
       status: requireFrozen ? ("blocked" as const) : ("ok" as const),
       exitCode: requireFrozen ? (1 as const) : (0 as const),
       reasons,
+      ...(requireFrozen ? {} : { skipReason: NO_CONTRACT_SKIP_REASON }),
+      warnings,
       contractFound,
       contractFrozen,
     });
@@ -173,6 +296,31 @@ export function checkGate(
     reasons.push(
       "Intent contract exists but is not frozen by user. Approve and freeze before implementing.",
     );
+  }
+
+  // A protected/allowed path that cannot possibly match anything is exactly
+  // the miss this gate exists to catch, so it is never silently ignored.
+  // intent-guard extract, import-spec, and freeze all validate an entry as it
+  // is written (see budget-paths.ts) and refuse a NEW one with this shape,
+  // but this contract may predate that validation or have been hand-edited
+  // after freezing, so the gate checks again here, independent of whether
+  // there is a diff to evaluate the budget against.
+  //
+  // This is a warning, not a blocking reason, through 1.x: PR #109 made this
+  // a blocking reason outright, but a schema-valid frozen contract carrying
+  // one of these shapes passed every check before that PR merged, so turning
+  // it into a hard block on upgrade would freeze every later check on a
+  // contract nobody re-approved. docs/release/stability-policy.md's
+  // deprecation rule applies (one minor release with warnings, then
+  // enforcement in the next major), so 1.7.0 warns, naming the entry and the
+  // reason, and 2.0.0 turns this into a blocking reason.
+  if (contract) {
+    const budgetPathIssues = validateBudgetPaths(contract.budget);
+    for (const issue of budgetPathIssues) {
+      warnings.push(
+        `Budget ${describeBudgetPathIssue(issue)}. This will block check and report starting in 2.0.0; edit the contract and run intent-guard freeze again before then.`,
+      );
+    }
   }
 
   // The single most important line in pull-request mode. A contract change is
@@ -245,6 +393,7 @@ export function checkGate(
     status: blocked ? ("blocked" as const) : ("ok" as const),
     exitCode: blocked ? (1 as const) : (0 as const),
     reasons,
+    warnings,
     contractFound,
     contractFrozen,
     drift,

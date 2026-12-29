@@ -13,10 +13,16 @@
  *
  * The floors here are deliberately narrow. They bound what a value may be, not
  * what a project may decide: a team that only wants to block on maximum drift
- * can still set every band to 100, and a team that trusts its own critical
- * constraints can still turn `hard_block_on_critical_constraints` off. What is
- * refused is a value outside the range the scorer can ever produce, which is
- * never a policy anybody chose on purpose.
+ * can still set every band to 100. What is refused is a value outside the
+ * range the scorer can ever produce, which is never a policy anybody chose on
+ * purpose.
+ *
+ * `hard_block_on_critical_constraints` is deprecated (1.13.1, removed in
+ * 2.0). It is still checked to be a boolean so existing config files keep
+ * loading, and it changes nothing: a score at or above the hard_block
+ * threshold already hard-blocks (see the note in drift.ts, and
+ * https://github.com/vaultcompasshq/intent-guard/issues/96). Setting it
+ * draws a one-line notice on stderr from parseConfigText in config.ts.
  */
 
 import { DRIFT_THRESHOLDS } from "./rubric.js";
@@ -69,6 +75,120 @@ function describe(value: unknown): string {
     return value > 0 ? ".inf" : "-.inf";
   }
   return JSON.stringify(value);
+}
+
+/**
+ * Every key the schema names, as a tree: a block maps to its own keys, a
+ * value maps to null. validateConductorConfig takes each block's allowed keys
+ * from here, so this tree and the keys the validator accepts cannot drift
+ * apart.
+ */
+type KeyTree = { readonly [key: string]: KeyTree | null };
+
+const SCHEMA_KEYS: KeyTree = {
+  version: null,
+  drift: {
+    mode: null,
+    thresholds: {
+      info: null,
+      warn: null,
+      soft_block: null,
+      hard_block: null,
+      strong_coverage: null,
+      partial_coverage: null,
+    },
+    hard_block_on_critical_constraints: null,
+  },
+  coach: { show_when_score_below: null, patterns_enabled: null },
+  constraints: { priority_order: null },
+  files: { active_contract: null, contracts_dir: null, drift_log: null },
+  integrations: {
+    superpowers: { require_contract_before: null },
+    downstream_pipeline: { enabled: null, issue_tracker_team_id: null },
+  },
+};
+
+/** The keys the block at `path` accepts ("" is the top level). */
+function keysAt(path: string): string[] {
+  let tree: KeyTree = SCHEMA_KEYS;
+  if (path !== "") {
+    for (const part of path.split(".")) {
+      const next = tree[part];
+      if (next === null || next === undefined) {
+        throw new Error(`config schema has no block at ${path}`);
+      }
+      tree = next;
+    }
+  }
+  return Object.keys(tree);
+}
+
+/**
+ * Every key in the file the schema does not name, by full path, in file
+ * order. Only descends into blocks that are blocks in the file too: a value
+ * of the wrong shape is left to the typed checks below, which name it.
+ */
+function unknownKeyPaths(value: unknown, tree: KeyTree, path: string, out: string[]): string[] {
+  if (!isPlainObject(value)) return out;
+  for (const key of Object.keys(value)) {
+    const full = path === "" ? key : `${path}.${key}`;
+    if (!Object.prototype.hasOwnProperty.call(tree, key)) {
+      out.push(full);
+      continue;
+    }
+    const sub = tree[key];
+    if (sub !== null) unknownKeyPaths(value[key], sub, full, out);
+  }
+  return out;
+}
+
+/**
+ * A config file whose path is `.conductor/config.yaml`. `.conductor` is the
+ * pre-1.3.0 name of the state directory, and also the name another tool in
+ * the same family used, so a file there that the schema refuses is as likely
+ * to be somebody else's config as a stale one of ours. The message says so.
+ */
+function isLegacyLocation(origin: string): boolean {
+  return /(^|[\\/:])\.conductor[\\/]config\.yaml$/.test(origin);
+}
+
+/**
+ * The one message for unknown keys. It lists every one in the file, not only
+ * the first, so a file with several is fixed in one pass; says which keys
+ * each affected block does accept; and ends with what to do. A file found in
+ * the legacy `.conductor/` directory gets the extra line about where Intent
+ * Guard's own config lives now.
+ */
+function unknownKeysMessage(origin: string, paths: string[]): string {
+  const quoted = paths.map((p) => `"${p}"`).join(", ");
+  const parents: string[] = [];
+  for (const p of paths) {
+    const dot = p.lastIndexOf(".");
+    const parent = dot === -1 ? "" : p.slice(0, dot);
+    if (!parents.includes(parent)) parents.push(parent);
+  }
+  const accepts = parents
+    .map((parent) => {
+      const where = parent === "" ? "The top level" : `"${parent}"`;
+      return `${where} accepts only: ${keysAt(parent).join(", ")}.`;
+    })
+    .join(" ");
+  const these = paths.length === 1 ? "that key" : "those keys";
+  let fix =
+    `Fix: remove or rename ${these} (the schema is in docs/cli-reference.md, ` +
+    `"Project config"), and run the command again.`;
+  if (isLegacyLocation(origin)) {
+    fix =
+      `This file is in .conductor/, the pre-1.3.0 name of Intent Guard's state ` +
+      `directory, so Intent Guard read it as its own config. Fix: if it belongs ` +
+      `to another tool, move it out of .conductor/ (settings for another tool ` +
+      `belong in that tool's own config file); if it is Intent Guard's, remove ` +
+      `${these} and move the directory to its current name with ` +
+      `git mv .conductor .intent-guard, so the config is .intent-guard/config.yaml.`;
+  }
+  return (
+    `unknown key${paths.length === 1 ? "" : "s"} ${quoted}. ${accepts} ${fix}`
+  );
 }
 
 /**
@@ -142,14 +262,7 @@ function optionalCoverage(ctx: Ctx, value: unknown, path: string): number | unde
 }
 
 function thresholds(ctx: Ctx, raw: unknown): DriftThresholds {
-  const block = object(ctx, raw, "drift.thresholds", [
-    "info",
-    "warn",
-    "soft_block",
-    "hard_block",
-    "strong_coverage",
-    "partial_coverage",
-  ]);
+  const block = object(ctx, raw, "drift.thresholds", keysAt("drift.thresholds"));
   const parsed: DriftThresholds = {
     info: optionalScore(ctx, block.info, "drift.thresholds.info") ?? DRIFT_THRESHOLDS.info,
     warn: optionalScore(ctx, block.warn, "drift.thresholds.warn") ?? DRIFT_THRESHOLDS.warn,
@@ -185,29 +298,19 @@ function thresholds(ctx: Ctx, raw: unknown): DriftThresholds {
  */
 export function validateConductorConfig(raw: unknown, origin: string): ConductorConfig {
   const ctx: Ctx = { origin };
-  const root = object(ctx, raw, "", [
-    "version",
-    "drift",
-    "coach",
-    "constraints",
-    "files",
-    "integrations",
-  ]);
+  // Every unknown key, before any other check, so a file with several is
+  // named in full in one message rather than one key per run.
+  const unknown = unknownKeyPaths(raw, SCHEMA_KEYS, "", []);
+  if (unknown.length > 0) fail(ctx, unknownKeysMessage(origin, unknown));
+  const root = object(ctx, raw, "", keysAt(""));
 
-  const driftBlock = object(ctx, root.drift, "drift", [
-    "mode",
-    "thresholds",
-    "hard_block_on_critical_constraints",
-  ]);
+  const driftBlock = object(ctx, root.drift, "drift", keysAt("drift"));
   const mode = optionalString(ctx, driftBlock.mode, "drift.mode");
   if (mode !== undefined && !DRIFT_MODES.includes(mode as (typeof DRIFT_MODES)[number])) {
     fail(ctx, `drift.mode must be one of ${DRIFT_MODES.join(", ")}, got ${JSON.stringify(mode)}.`);
   }
 
-  const coachBlock = object(ctx, root.coach, "coach", [
-    "show_when_score_below",
-    "patterns_enabled",
-  ]);
+  const coachBlock = object(ctx, root.coach, "coach", keysAt("coach"));
   let patternsEnabled: ConductorConfig["coach"]["patterns_enabled"] | undefined;
   if (coachBlock.patterns_enabled !== undefined && coachBlock.patterns_enabled !== null) {
     if (coachBlock.patterns_enabled === "all") {
@@ -221,27 +324,20 @@ export function validateConductorConfig(raw: unknown, origin: string): Conductor
     }
   }
 
-  const constraintsBlock = object(ctx, root.constraints, "constraints", ["priority_order"]);
-  const filesBlock = object(ctx, root.files, "files", [
-    "active_contract",
-    "contracts_dir",
-    "drift_log",
-  ]);
-  const integrationsBlock = object(ctx, root.integrations, "integrations", [
-    "superpowers",
-    "downstream_pipeline",
-  ]);
+  const constraintsBlock = object(ctx, root.constraints, "constraints", keysAt("constraints"));
+  const filesBlock = object(ctx, root.files, "files", keysAt("files"));
+  const integrationsBlock = object(ctx, root.integrations, "integrations", keysAt("integrations"));
   const superpowersBlock = object(
     ctx,
     integrationsBlock.superpowers,
     "integrations.superpowers",
-    ["require_contract_before"],
+    keysAt("integrations.superpowers"),
   );
   const pipelineBlock = object(
     ctx,
     integrationsBlock.downstream_pipeline,
     "integrations.downstream_pipeline",
-    ["enabled", "issue_tracker_team_id"],
+    keysAt("integrations.downstream_pipeline"),
   );
 
   const defaults = DEFAULT_CONDUCTOR_CONFIG;

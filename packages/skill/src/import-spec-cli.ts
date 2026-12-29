@@ -5,7 +5,14 @@ import {
   loadAllConstraints,
   writeContract,
 } from "@vaultcompass/intent-guard-core";
-import { isHelpFlag, isVersionFlag, missingValue, printUsage, printVersion } from "./usage.js";
+import {
+  isHelpFlag,
+  isVersionFlag,
+  missingValue,
+  pathSuggestionLine,
+  printUsage,
+  printVersion,
+} from "./usage.js";
 
 const USAGE = `Usage: intent-guard import-spec [flags]
 
@@ -22,6 +29,8 @@ Flags:
   --spec <path>             superpowers: the design spec markdown file
   --plan <path>             superpowers: the plan markdown file
   --dry-run                 Print the draft without writing it
+  --verbose                 Say on stderr which near-duplicate item each
+                            kept item replaced
   --help, -h                Show this help
   --version, -v             Print the version
 
@@ -30,6 +39,9 @@ superpowers imports the spec as requirements and the plan as tasks. With no
 plan in docs/superpowers/plans whose stem matches, with a trailing -design
 stripped. --plan without --spec is an error, and so is --spec or --plan
 combined with --from spec-kit, --from kiro, or --spec-dir.`;
+
+const REVIEW_NOTICE =
+  "Review each item; polarity is inferred from headings and modals and may be wrong.";
 
 // A usage error is not a help request: it goes to stderr and exits non-zero.
 // The offending argument is named when there is one, because "here is the
@@ -64,6 +76,7 @@ function parseArgs(argv: string[]) {
   let specPath = "";
   let planPath = "";
   let dryRun = false;
+  let verbose = false;
   let help = false;
   let version = false;
 
@@ -96,6 +109,8 @@ function parseArgs(argv: string[]) {
       tasksPath = argv[++i];
     } else if (arg === "--dry-run") {
       dryRun = true;
+    } else if (arg === "--verbose") {
+      verbose = true;
     } else if (isHelpFlag(arg)) {
       help = true;
     } else if (isVersionFlag(arg)) {
@@ -130,6 +145,7 @@ function parseArgs(argv: string[]) {
     specPath: specPath || undefined,
     planPath: planPath || undefined,
     dryRun,
+    verbose,
     help,
     version,
   };
@@ -157,6 +173,32 @@ try {
   };
 
   const writtenPath = args.dryRun ? null : writeContract(args.projectRoot, contract);
+
+  // Every item the importer inferred, in both lists, in front of the person
+  // about to freeze them. Which list an item lands in is read from the spec's
+  // headings ("Non-goals", "Background") and from modal verbs, and that
+  // reading can be wrong in either direction, so "review the draft" is not
+  // enough: a non-goal that landed in in_scope authorises exactly what the
+  // spec ruled out. stderr, so stdout stays one JSON document.
+  const reviewLines = [
+    REVIEW_NOTICE,
+    "in_scope:",
+    ...(contract.in_scope.length > 0 ? contract.in_scope.map((item) => `  - ${item}`) : ["  (none)"]),
+    "out_of_scope:",
+    ...(contract.out_of_scope.length > 0
+      ? contract.out_of_scope.map((item) => `  - ${item}`)
+      : ["  (none)"]),
+  ];
+  console.error(reviewLines.join("\n"));
+  for (const warning of imported.warnings) console.error(`warning: ${warning}`);
+  if (imported.pathSuggestions.length > 0) console.error(pathSuggestionLine(imported.pathSuggestions));
+  const replaced = [...(loaded.replaced ?? []), ...imported.replaced];
+  if (args.verbose) {
+    for (const entry of replaced) {
+      console.error(`replaced: "${entry.replaced}" (kept "${entry.kept}")`);
+    }
+  }
+
   console.log(
     JSON.stringify({
       valid: true,
@@ -168,8 +210,18 @@ try {
       })),
       written_path: writtenPath,
       frozen: false,
-      next_step: "Review the imported draft, then approve with: intent-guard freeze --project <root> --approved-by <name>",
+      next_step:
+        "Review each in_scope and out_of_scope item (move or delete any that landed in the wrong list), then approve with: intent-guard freeze --project <root> --approved-by <name>",
+      review: {
+        notice: REVIEW_NOTICE,
+        in_scope: contract.in_scope,
+        out_of_scope: contract.out_of_scope,
+      },
       loaded_constraint_files: loaded.loadedFiles,
+      sections: imported.sections,
+      warnings: imported.warnings,
+      suggested_allowed_paths: imported.pathSuggestions,
+      replaced,
       contract_yaml: stringify(contract),
     }),
   );

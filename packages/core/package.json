@@ -1,6 +1,6 @@
 {
   "name": "@vaultcompass/intent-guard-core",
-  "version": "1.5.2",
+  "version": "1.13.1",
   "type": "module",
   "description": "Core prompt coaching, drift scoring, gate, correction, and memory-index utilities for Intent Guard",
   "license": "MIT",
@@ -43,11 +43,11 @@
   },
   "dependencies": {
     "@vaultcompass/intent-guard-schema": "workspace:*",
-    "yaml": "^2.8.0"
+    "yaml": "^2.9.1"
   },
   "devDependencies": {
-    "@types/node": "^22.10.5",
+    "@types/node": "^22.20.8",
     "typescript": "^5.7.3",
-    "vitest": "^3.0.5"
+    "vitest": "^5.1.2"
   }
 }

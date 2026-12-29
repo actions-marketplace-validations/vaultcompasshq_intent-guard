@@ -1,4 +1,9 @@
-import type { IntentContract } from "@vaultcompass/intent-guard-schema";
+import type {
+  ConstraintPriority,
+  ConstraintSource,
+  IntentContract,
+} from "@vaultcompass/intent-guard-schema";
+import { askScopeSentences } from "./extract.js";
 import { findingFingerprint } from "./fingerprint.js";
 import { DRIFT_WEIGHTS, type DriftAction } from "./rubric.js";
 import {
@@ -8,12 +13,16 @@ import {
 import {
   CONSTRAINT_NOISE_TOKENS,
   discriminatingTokens,
+  mentionsChangedBasename,
+  namesChangedFile,
   intersectingTokens,
   matchStrength,
   outOfScopeTouch,
   pathSegmentTokens,
+  prohibitedSubject,
   slashJoinedPathHits,
   tokenize,
+  tokensMatch,
 } from "./tokenize.js";
 
 export interface DriftSignals {
@@ -31,6 +40,10 @@ export interface DriftSignals {
 
 export interface ScoreDriftOptions {
   thresholds?: DriftThresholds;
+  /**
+   * @deprecated since 1.13.1, removed in 2.0 (issue 96). Has no effect: a
+   * score at or above `thresholds.hard_block` already hard-blocks.
+   */
   hard_block_on_critical_constraints?: boolean;
 }
 
@@ -67,6 +80,13 @@ export interface DriftFinding {
    * advisory. `none` never becomes a finding.
    */
   strength?: "strong" | "partial";
+  /**
+   * True when a strong prose-sourced constraint match was capped and did
+   * not raise the score. Absent on every other finding. Not part of the
+   * fingerprint: consumers should read this field rather than the message
+   * prefix, which is documented as unstable.
+   */
+  advisory?: true;
 }
 
 export interface DriftScore {
@@ -107,27 +127,49 @@ const DEFAULT_THRESHOLDS: DriftThresholds = {
   partial_coverage: 0.3,
 };
 
-const PRIORITY_SEVERITY: Record<string, number> = {
+const PRIORITY_SEVERITY: Record<ConstraintPriority, number> = {
   critical: 90,
   high: 60,
   medium: 35,
   low: 15,
 };
 
-// The cap keys on the constraint's source, not on where it currently lives:
-// extract writes a prose-sourced constraint into the frozen contract
-// verbatim, and freezing does not change its source, so it stays capped
-// after freeze. A strong match is still recorded, and it does not raise
-// constraintViolation, criticalViolated, or the exit code. user-stated and
-// the other contract sources keep priority severity. The only way to a
-// blocking constraint from a prose rule is `intent-guard correct
-// --promote`, which records source: user-correction.
-const PROSE_CONSTRAINT_SOURCES = new Set([
-  "AGENTS.md",
-  "CLAUDE.md",
-  "GEMINI.md",
-  "cursor-rules",
-]);
+const KNOWN_PRIORITIES = new Set<string>(Object.keys(PRIORITY_SEVERITY));
+
+// Exhaustive partition of ConstraintSource. Adding a source without
+// classifying it here is a compile error, so a new prose location cannot
+// silently skip the advisory cap (issue 95). The cap keys on the
+// constraint's source, not on where it currently lives: extract writes a
+// prose-sourced constraint into the frozen contract verbatim, and freezing
+// does not change its source, so it stays capped after freeze. A strong
+// match is still recorded, and it does not raise constraintViolation,
+// criticalViolated, or the exit code. user-stated and the other contract
+// sources keep priority severity. The only way to a blocking constraint
+// from a prose rule is `intent-guard correct --promote`, which records
+// source: user-correction.
+const CONSTRAINT_SOURCE_IS_PROSE: Record<ConstraintSource, boolean> = {
+  "AGENTS.md": true,
+  "CLAUDE.md": true,
+  "GEMINI.md": true,
+  "cursor-rules": true,
+  "continue-rules": true,
+  "kiro-steering": true,
+  "user-stated": false,
+  "user-correction": false,
+  "superpowers-spec": false,
+  "project-spec": false,
+};
+
+function isProseConstraintSource(source: string): boolean {
+  return (
+    Object.hasOwn(CONSTRAINT_SOURCE_IS_PROSE, source) &&
+    CONSTRAINT_SOURCE_IS_PROSE[source as ConstraintSource]
+  );
+}
+
+function knownPriority(priority: string): ConstraintPriority | null {
+  return KNOWN_PRIORITIES.has(priority) ? (priority as ConstraintPriority) : null;
+}
 
 const PIVOT_PHRASES = /\b(actually|also|while we're at it|and another thing)\b/i;
 
@@ -158,29 +200,71 @@ function pathSemanticTokens(path: string): string[] {
   return tokens;
 }
 
-/** Union of tokens describing what the work touched (paths + signals). */
-export function targetTokens(input: DriftSignals): { all: Set<string>; pathSegs: Set<string> } {
+/**
+ * Union of tokens describing what the work touched (paths + signals).
+ * `beyondName` is the same union without the tokens that come only from a
+ * changed file's own name: a directory segment, a path-category token and a
+ * signal all count, the file name alone does not.
+ */
+export function targetTokens(input: DriftSignals): {
+  all: Set<string>;
+  pathSegs: Set<string>;
+  beyondName: Set<string>;
+  beyondNameSegs: Set<string>;
+} {
   const all = new Set<string>();
   const pathSegs = new Set<string>();
+  const beyondName = new Set<string>();
+  const beyondNameSegs = new Set<string>();
   for (const path of input.changedPaths ?? []) {
+    const normalized = path.replace(/\\/g, "/");
+    const dir = normalized.includes("/") ? normalized.slice(0, normalized.lastIndexOf("/")) : "";
     for (const t of tokenize(path)) all.add(t);
-    for (const t of pathSemanticTokens(path)) all.add(t);
+    for (const t of pathSemanticTokens(path)) {
+      all.add(t);
+      // A category is read from the path's shape (package.json is a
+      // manifest), not a keyword in a name, so it counts.
+      beyondName.add(t);
+    }
     for (const t of pathSegmentTokens(path)) {
       all.add(t);
       pathSegs.add(t);
     }
+    for (const t of tokenize(dir)) beyondName.add(t);
+    for (const t of pathSegmentTokens(dir)) {
+      beyondName.add(t);
+      beyondNameSegs.add(t);
+    }
   }
   for (const signal of input.signals ?? []) {
-    for (const t of tokenize(signal)) all.add(t);
+    for (const t of tokenize(signal)) {
+      all.add(t);
+      beyondName.add(t);
+    }
   }
-  return { all, pathSegs };
+  return { all, pathSegs, beyondName, beyondNameSegs };
 }
+
+const FILE_NAME_ONLY = " (file name only, not counted)";
 
 /** Tokens describing the agreed work -- used to subtract non-discriminating tokens. */
 function scopeTokens(contract: IntentContract): Set<string> {
   const all = new Set<string>();
-  for (const item of [...contract.in_scope, contract.original_ask]) {
+  for (const item of contract.in_scope) {
     for (const t of tokenize(item)) all.add(t);
+  }
+  // An ask token joins only when no rule token matches it, so as written the
+  // ask subtracts nothing from any rule (proof: docs/INVARIANTS.md, "A
+  // file-name keyword match alone is not drift"). Kept as defence in depth;
+  // in_scope is what narrows a rule.
+  const ruleTokens = new Set<string>();
+  for (const text of [...contract.out_of_scope, ...contract.constraints.map((c) => c.rule)]) {
+    for (const t of tokenize(prohibitedSubject(text))) ruleTokens.add(t);
+  }
+  for (const sentence of askScopeSentences(contract.original_ask)) {
+    for (const t of tokenize(sentence)) {
+      if (![...ruleTokens].some((r) => tokensMatch(r, t))) all.add(t);
+    }
   }
   return all;
 }
@@ -197,6 +281,7 @@ export function scoreDrift(
     message: string,
     matched: string[],
     strength?: "strong" | "partial",
+    advisory?: true,
   ): void => {
     details.push({
       fingerprint: findingFingerprint({
@@ -209,13 +294,14 @@ export function scoreDrift(
       message,
       matched,
       ...(strength ? { strength } : {}),
+      ...(advisory ? { advisory } : {}),
     });
   };
 
   const thresholds = { ...DEFAULT_THRESHOLDS, ...options.thresholds };
   const hardBlockCritical = options.hard_block_on_critical_constraints ?? true;
 
-  const { all: target, pathSegs } = targetTokens(input);
+  const { all: target, pathSegs, beyondName, beyondNameSegs } = targetTokens(input);
   const scope = scopeTokens(contract);
 
   // Scope creep: out-of-scope items touched by the work.
@@ -226,7 +312,8 @@ export function scoreDrift(
   );
 
   for (const item of contract.out_of_scope) {
-    const discriminating = discriminatingTokens(item, scope);
+    // Matchers come from what the item prohibits, not its negation word.
+    const discriminating = discriminatingTokens(prohibitedSubject(item), scope);
     const slashHits = slashJoinedPathHits(item, input.changedPaths ?? []);
     const tokenHits =
       discriminating.size === 0
@@ -237,11 +324,27 @@ export function scoreDrift(
     // matched only when the overlap is empty.
     const matched = tokenHits.length > 0 ? tokenHits : slashHits;
     if (matched.length === 0) continue;
-    const strength =
+    const fullStrength =
       slashHits.length > 0
         ? "strong"
         : matchStrength(discriminating, matched, thresholds);
-    if (strength === "none") continue;
+    if (fullStrength === "none") continue;
+    // Path matches are preferred over file-name keywords, for out_of_scope
+    // items only. When the changed file's own name is the SOLE evidence
+    // ("SyncStatus.tsx" against "Do not change sync"), the finding is
+    // reported as partial and not counted. Any other evidence (a directory
+    // segment, a path category, a slash path, a word of the item that names
+    // the file under the closed rule in namesChangedFile, the whole basename
+    // under the mentionsChangedBasename safety net, a signal) and the full
+    // strength counts, name tokens included.
+    const otherEvidence =
+      slashHits.length > 0 ||
+      namesChangedFile(item, input.changedPaths ?? []) ||
+      mentionsChangedBasename(item, input.changedPaths ?? []) ||
+      (discriminating.size > 0 &&
+        outOfScopeTouch(discriminating, beyondName, beyondNameSegs).length > 0);
+    const nameOnly = !otherEvidence;
+    const strength = nameOnly ? "partial" : fullStrength;
     if (strength === "strong") {
       scopeHits += 1;
       // Overlap with an acceptance criterion amplifies divergence.
@@ -255,7 +358,7 @@ export function scoreDrift(
       "scope_creep",
       `scope_creep:${item}`,
       strength === "partial"
-        ? `possible Out-of-scope touched: "${item}" (matched: ${matched.join(", ")})`
+        ? `possible Out-of-scope touched: "${item}" (matched: ${matched.join(", ")})${nameOnly ? FILE_NAME_ONLY : ""}`
         : `Out-of-scope touched: "${item}" (matched: ${matched.join(", ")})`,
       matched,
       strength,
@@ -267,7 +370,7 @@ export function scoreDrift(
   let constraintViolation = 0;
   let criticalViolated = false;
   for (const c of contract.constraints) {
-    const discriminating = discriminatingTokens(c.rule, scope);
+    const discriminating = discriminatingTokens(prohibitedSubject(c.rule), scope);
     const slashHits = slashJoinedPathHits(c.rule, input.changedPaths ?? []);
     const tokenHits =
       discriminating.size === 0 ? [] : intersectingTokens(discriminating, target);
@@ -279,6 +382,10 @@ export function scoreDrift(
       if (!matched.includes(hit)) matched.push(hit);
     }
     if (matched.length === 0) continue;
+    // Constraints keep their full strength: no file-name demotion. The hook
+    // and the Action pass no signals, so for a constraint a file name is
+    // often the only evidence there is ("Never modify billing" against
+    // src/billing.ts).
     const strength = matchStrength(
       discriminating,
       matched,
@@ -286,30 +393,40 @@ export function scoreDrift(
       CONSTRAINT_NOISE_TOKENS,
     );
     if (strength === "none") continue;
-    const prose = PROSE_CONSTRAINT_SOURCES.has(c.source);
+    const prose = isProseConstraintSource(c.source);
+    const priority = knownPriority(c.priority);
+    // An unvalidated priority outside the schema enum is not a real
+    // priority. Fail closed: score it as critical rather than falling
+    // through to low, and never interpolate the raw value into a message
+    // that would start with "advisory " (issue 114). A contract file with
+    // such a priority is rejected when it is loaded.
+    const scoredPriority: ConstraintPriority = priority ?? "critical";
     if (strength === "strong" && !prose) {
-      const severity = PRIORITY_SEVERITY[c.priority] ?? PRIORITY_SEVERITY.low;
+      const severity = PRIORITY_SEVERITY[scoredPriority];
       if (severity > constraintViolation) constraintViolation = severity;
-      if (c.priority === "critical") criticalViolated = true;
+      if (scoredPriority === "critical") criticalViolated = true;
     }
     // The priority is in the message but not in the rule id: raising a
     // constraint from high to critical is the same finding about the same
     // rule, and a stored id should survive that edit. A prose source is
     // capped at advisory even when the match is strong: the message names
-    // that, and the matched term, and the score is left alone.
+    // that, and the matched term, and the score is left alone. The
+    // machine-readable mark is finding.advisory, not the prefix.
     const matchedText = matched.join(", ");
-    const message =
-      prose && strength === "strong"
-        ? `advisory ${c.priority} constraint at risk: "${c.rule}" (matched: ${matchedText})`
-        : strength === "partial"
-          ? `possible ${c.priority} constraint at risk: "${c.rule}" (matched: ${matchedText})`
-          : `${c.priority} constraint at risk: "${c.rule}" (matched: ${matchedText})`;
+    const priorityLabel = priority ?? "invalid priority";
+    const capped = prose && strength === "strong";
+    const message = capped
+      ? `advisory ${priorityLabel} constraint at risk: "${c.rule}" (matched: ${matchedText})`
+      : strength === "partial"
+        ? `possible ${priorityLabel} constraint at risk: "${c.rule}" (matched: ${matchedText})`
+        : `${priorityLabel} constraint at risk: "${c.rule}" (matched: ${matchedText})`;
     addFinding(
       "constraint_violation",
       `constraint_violation:${c.rule}`,
       message,
       matched,
       strength,
+      capped ? true : undefined,
     );
   }
 
@@ -366,6 +483,13 @@ export function scoreDrift(
   const overall = Math.min(100, Math.max(weighted, floor));
   let action = driftActionForScore(overall, thresholds);
 
+  // No observable effect today: driftActionForScore has already returned
+  // "hard_block" for any overall at or above thresholds.hard_block, so neither
+  // hard_block_on_critical_constraints nor criticalViolated changes the
+  // result. Issue 96 was ruled on 2026-12-19: the setting is deprecated in
+  // 1.13.1 (a notice when a config file sets it, no change to any verdict)
+  // and removed in 2.0, together with this branch.
+  // https://github.com/vaultcompasshq/intent-guard/issues/96
   if (hardBlockCritical && criticalViolated && overall >= thresholds.hard_block) {
     action = "hard_block";
   }

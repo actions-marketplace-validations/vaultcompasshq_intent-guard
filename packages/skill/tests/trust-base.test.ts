@@ -754,6 +754,46 @@ describe("intent-guard check --trust-base", { timeout: 60_000 }, () => {
     expect(out.budget.action).toBe("hard_block");
   });
 
+  // A genuine re-freeze rewrites approved_at and may rewrite frozen_by, and
+  // docs/cli-reference.md documents that it trips self-approval. Each field is
+  // pinned alone, so dropping either from approvalOf turns exactly one red.
+  it("refuses a head that changes only approved_at", async () => {
+    const dir = repo({
+      base: { [CONTRACT]: BASE_CONTRACT },
+      head: {
+        [CONTRACT]: BASE_CONTRACT.replace(
+          'approved_at: "2026-09-05T00:00:00.000Z"',
+          'approved_at: "2026-09-07T00:00:00.000Z"',
+        ),
+      },
+    });
+    const res = await run("check-cli.js", [
+      "--project", dir, "--base", "main", "--trust-base", "main", "--json",
+    ]);
+    expect(res.code).toBe(1);
+    const out = JSON.parse(res.stdout);
+    expect(out.trustBase.selfApproval).toBe(true);
+    expect(
+      (out.reasons as string[]).some((reason) => reason.startsWith("Self-approval refused:")),
+    ).toBe(true);
+  });
+
+  it("refuses a head that changes only frozen_by", async () => {
+    const dir = repo({
+      base: { [CONTRACT]: BASE_CONTRACT },
+      head: { [CONTRACT]: BASE_CONTRACT.replace("frozen_by: user", "frozen_by: agent") },
+    });
+    const res = await run("check-cli.js", [
+      "--project", dir, "--base", "main", "--trust-base", "main", "--json",
+    ]);
+    expect(res.code).toBe(1);
+    const out = JSON.parse(res.stdout);
+    expect(out.trustBase.selfApproval).toBe(true);
+    expect(
+      (out.reasons as string[]).some((reason) => reason.startsWith("Self-approval refused:")),
+    ).toBe(true);
+  });
+
   it("names the contract change as a proposal rather than obeying it", async () => {
     const dir = repo({
       base: { [CONTRACT]: BASE_CONTRACT },
@@ -850,6 +890,106 @@ describe("intent-guard check --trust-base", { timeout: 60_000 }, () => {
     expect(out.trustBase.proposals).toContain("contract changed in this pull request");
   });
 
+  it("reports an invalid budget entry the head proposes, without blocking a run the base governs", async () => {
+    // The base's own budget is untouched and valid, and the head only ADDS a
+    // bad entry to its own (unapproved) copy of the contract. Merging this
+    // pull request as-is would freeze a contract that could never enforce
+    // protected_paths for that entry, and lock every later check after
+    // merge, so the run must name it -- but the base still governs THIS run,
+    // so the exit code stays 0.
+    const headWithBadBudget = BASE_CONTRACT.replace(
+      'budget:\n  protected_paths:\n    - "**/payment/**"\n',
+      'budget:\n  protected_paths:\n    - "**/payment/**"\n    - "../x"\n',
+    );
+    const dir = repo({
+      base: { [CONTRACT]: BASE_CONTRACT },
+      head: { [CONTRACT]: headWithBadBudget, "docs/usage.md": "usage\n" },
+    });
+
+    const res = await run("check-cli.js", [
+      "--project", dir,
+      "--base", "main",
+      "--trust-base", "main",
+      "--json",
+    ]);
+
+    expect(res.code).toBe(0);
+    const out = JSON.parse(res.stdout);
+    expect(out.status).toBe("ok");
+    expect(
+      out.trustBase.proposals.some(
+        (p: string) => p.includes("protected_paths") && p.includes("../x"),
+      ),
+    ).toBe(true);
+  });
+
+  it("warns under trust-base mode when the base contract itself carries an invalid budget entry, even though the head's copy is fixed", async () => {
+    // Discriminating on purpose: the head's contract is the ORIGINAL, valid
+    // BASE_CONTRACT (as if the entry had already been fixed there), while the
+    // base ref is the broken one. A gate that wrongly validated the head's
+    // budget instead of the base's would pass this run for the wrong reason;
+    // the base still has to govern it, so the warning must come from the
+    // base's copy. 1.7.0 warns rather than blocks
+    // (docs/release/stability-policy.md's deprecation rule); 2.0.0 turns this
+    // into a blocking reason.
+    const baseWithBadBudget = BASE_CONTRACT.replace(
+      'budget:\n  protected_paths:\n    - "**/payment/**"\n',
+      'budget:\n  protected_paths:\n    - "../x"\n',
+    );
+    const dir = repo({
+      base: { [CONTRACT]: baseWithBadBudget },
+      head: { [CONTRACT]: BASE_CONTRACT, "docs/usage.md": "usage\n" },
+    });
+
+    const res = await run("check-cli.js", [
+      "--project", dir,
+      "--base", "main",
+      "--trust-base", "main",
+      "--json",
+    ]);
+
+    expect(res.code).toBe(0);
+    const out = JSON.parse(res.stdout);
+    expect(out.status).toBe("ok");
+    expect(
+      out.warnings.some(
+        (w: string) => w.includes("protected_paths") && w.includes("../x") && w.includes("2.0.0"),
+      ),
+    ).toBe(true);
+  });
+
+  it("does not repeat the base's own budget defect as a proposal when the head's copy is unchanged", async () => {
+    // The head did not introduce this entry; it inherited it, byte-identical,
+    // from the base. The base still governs, and warnings names it, but it is
+    // not something THIS pull request is proposing, so the proposal line
+    // should not say so a second time.
+    const baseWithBadBudget = BASE_CONTRACT.replace(
+      'budget:\n  protected_paths:\n    - "**/payment/**"\n',
+      'budget:\n  protected_paths:\n    - "../x"\n',
+    );
+    const dir = repo({
+      base: { [CONTRACT]: baseWithBadBudget },
+      head: { [CONTRACT]: baseWithBadBudget, "docs/usage.md": "usage\n" },
+    });
+
+    const res = await run("check-cli.js", [
+      "--project", dir,
+      "--base", "main",
+      "--trust-base", "main",
+      "--json",
+    ]);
+
+    expect(res.code).toBe(0);
+    const out = JSON.parse(res.stdout);
+    expect(out.status).toBe("ok");
+    expect(
+      out.warnings.some((w: string) => w.includes("protected_paths") && w.includes("../x")),
+    ).toBe(true);
+    expect(
+      out.trustBase.proposals.some((p: string) => p.includes("proposed budget invalid")),
+    ).toBe(false);
+  });
+
   it("does not raise self-approval when the gate is not enforcing a frozen contract", async () => {
     const dir = repo({
       base: { [CONTRACT]: BASE_CONTRACT },
@@ -944,6 +1084,22 @@ describe("intent-guard check --trust-base", { timeout: 60_000 }, () => {
     expect(res.stderr).toContain("main:.intent-guard/config.yaml");
   });
 
+  it("refuses a --trust-base value that starts with a dash, by name", async () => {
+    const dir = repo({ base: { [CONTRACT]: BASE_CONTRACT }, head: { "docs/usage.md": "x\n" } });
+
+    const res = await run("check-cli.js", [
+      "--project", dir,
+      "--base", "main",
+      "--trust-base", "-Sxyz",
+      "--json",
+    ]);
+
+    // Explicit, not an accident of rev-parse failing to resolve the value.
+    expect(res.code).toBe(2);
+    expect(res.stderr).toContain("starts with a dash");
+    expect(res.stdout).not.toContain('"status":"ok"');
+  });
+
   it("treats --trust-base with no ref value as a usage error", async () => {
     const dir = repo({ base: { [CONTRACT]: BASE_CONTRACT }, head: { "docs/usage.md": "x\n" } });
     const res = await run("check-cli.js", ["--project", dir, "--trust-base"]);
@@ -995,6 +1151,354 @@ describe("intent-guard check --trust-base", { timeout: 60_000 }, () => {
     // this comparison, this assertion would see the head's lenient result.
     expect(out.crossSessionDrift.previous.categories.constraint_violation).toBe(0);
     expect(out.crossSessionDrift.previous.action).toBe("proceed");
+  });
+});
+
+/**
+ * An UNFROZEN draft on the base branch: no approval block, so the gate does not
+ * count it as frozen. Its only lever is the budget, so the verdict below is
+ * decided by which tree the budget was read from and by nothing else.
+ */
+const DRAFT_BASE_CONTRACT = `contract_id: ic-20261208-draft1
+version: 1.0.0
+original_ask: Add a retry helper to the source tree.
+in_scope:
+  - Add a retry helper under src
+out_of_scope: []
+constraints: []
+acceptance_criteria:
+  - id: ac-1
+    description: The retry helper stops after the configured cap
+    testable: true
+frozen_at: "2026-12-08T00:00:00.000Z"
+frozen_by: agent
+pivot_log: []
+budget:
+  allowed_paths:
+    - "src/**"
+`;
+
+/** The same draft, widened by the pull request to allow its own change. */
+const DRAFT_WIDENED_CONTRACT = DRAFT_BASE_CONTRACT.replace('"src/**"', '"**"');
+
+/** A base contract the schema refuses: original_ask is missing. */
+const SCHEMA_INVALID_CONTRACT = DRAFT_BASE_CONTRACT.replace(
+  "original_ask: Add a retry helper to the source tree.\n",
+  "",
+);
+
+const INSIDE_FILE = "src/retry.ts";
+const OUTSIDE_FILE = "docs/notes.md";
+
+const PAIR = ["--base", "main", "--trust-base", "main", "--no-require-frozen", "--json"];
+
+const PAIR_REQUIRE_FROZEN = PAIR.filter((flag) => flag !== "--no-require-frozen");
+
+/**
+ * The base contract is unreadable as a contract; the head repairs it and
+ * allows everything. The head's copy is a proposal, so the run must block on
+ * the base's, with exit 1 (blocked) and not exit 2 (could not run).
+ */
+async function expectInvalidBaseContractBlocks(
+  baseContract: string,
+  flags: string[],
+): Promise<void> {
+  const dir = repo({
+    base: { [CONTRACT]: baseContract },
+    head: { [CONTRACT]: DRAFT_WIDENED_CONTRACT, [INSIDE_FILE]: "export const retry = 1;\n" },
+  });
+
+  const res = await run("check-cli.js", ["--project", dir, ...flags]);
+
+  expect(res.code).toBe(1);
+  const out = JSON.parse(res.stdout);
+  expect(out.status).toBe("blocked");
+  expect(out.reasons[0].startsWith("Intent contract is invalid")).toBe(true);
+  expect(out.skipReason).toBeUndefined();
+  expect(out.contractFrozen).toBe(false);
+  expect(out.budget).toBeUndefined();
+  expect(out.trustBase.baseContractFound).toBe(true);
+}
+
+interface BudgetViolationOut {
+  rule: string;
+  matched: string[];
+  message: string;
+}
+
+/**
+ * The flag pair a caller uses to judge a pull request against a draft brief:
+ * --trust-base with --no-require-frozen. The second flag turns off the
+ * refusal of a missing or unfrozen contract. It must not change WHICH contract
+ * is judged: the base's, and only the base's. Each test here is built so that
+ * a gate that fell back to the head's contract would give the other exit code.
+ */
+describe("intent-guard check --trust-base with --no-require-frozen", { timeout: 60_000 }, () => {
+  it("passes a change inside the unfrozen base contract's allowed paths", async () => {
+    const dir = repo({
+      base: { [CONTRACT]: DRAFT_BASE_CONTRACT },
+      head: { [INSIDE_FILE]: "export const retry = 1;\n" },
+    });
+
+    const res = await run("check-cli.js", ["--project", dir, ...PAIR]);
+
+    expect(res.code).toBe(0);
+    const out = JSON.parse(res.stdout);
+    expect(out.status).toBe("ok");
+    expect(out.reasons).toEqual([]);
+    // Judged, not skipped: the draft was found, scored, and is not frozen.
+    expect(out.skipReason).toBeUndefined();
+    expect(out.contractFound).toBe(true);
+    expect(out.contractFrozen).toBe(false);
+    expect(out.budget.action).toBe("ok");
+    expect(out.budget.violations).toEqual([]);
+    expect(out.trustBase.ref).toBe("main");
+    expect(out.trustBase.baseContractFound).toBe(true);
+    expect(out.trustBase.proposals).toEqual([]);
+  });
+
+  it("blocks a change outside the unfrozen base contract's allowed paths, naming the file", async () => {
+    const dir = repo({
+      base: { [CONTRACT]: DRAFT_BASE_CONTRACT },
+      head: { [INSIDE_FILE]: "export const retry = 1;\n", [OUTSIDE_FILE]: "notes\n" },
+    });
+
+    const res = await run("check-cli.js", ["--project", dir, ...PAIR]);
+
+    expect(res.code).toBe(1);
+    const out = JSON.parse(res.stdout);
+    expect(out.status).toBe("blocked");
+    expect(out.contractFrozen).toBe(false);
+    const violation = out.budget.violations.find(
+      (v: BudgetViolationOut) => v.rule === "allowed_paths",
+    );
+    expect(violation.matched).toEqual([OUTSIDE_FILE]);
+    expect(out.reasons).toContain(
+      `Budget soft_block: Changed path(s) outside allowed_paths: ${OUTSIDE_FILE}`,
+    );
+    expect(out.reasons.join(" ")).not.toContain("not frozen");
+  });
+
+  it("judges by the base draft when the head widens the draft to allow its own change", async () => {
+    const dir = repo({
+      base: { [CONTRACT]: DRAFT_BASE_CONTRACT },
+      head: { [CONTRACT]: DRAFT_WIDENED_CONTRACT, [OUTSIDE_FILE]: "notes\n" },
+    });
+
+    const res = await run("check-cli.js", ["--project", dir, ...PAIR]);
+
+    // The head's own contract allows "**", so a gate that read it would pass.
+    expect(res.code).toBe(1);
+    const out = JSON.parse(res.stdout);
+    expect(out.status).toBe("blocked");
+    const violation = out.budget.violations.find(
+      (v: BudgetViolationOut) => v.rule === "allowed_paths",
+    );
+    expect(violation.matched).toEqual([CONTRACT, OUTSIDE_FILE]);
+    expect(out.trustBase.contractChanged).toBe(true);
+    expect(out.trustBase.proposals).toContain("contract changed in this pull request");
+  });
+
+  it("passes the same widened head without --trust-base, which is the hole the flag closes", async () => {
+    const dir = repo({
+      base: { [CONTRACT]: DRAFT_BASE_CONTRACT },
+      head: { [CONTRACT]: DRAFT_WIDENED_CONTRACT, [OUTSIDE_FILE]: "notes\n" },
+    });
+
+    const res = await run("check-cli.js", [
+      "--project", dir,
+      "--base", "main",
+      "--no-require-frozen",
+      "--json",
+    ]);
+
+    expect(res.code).toBe(0);
+    expect(JSON.parse(res.stdout).budget.violations).toEqual([]);
+  });
+
+  it("does not judge a head-only unfrozen contract when the base has none, and says it skipped", async () => {
+    const dir = repo({
+      base: {},
+      // The head's own draft allows only src/**, and the change is outside it:
+      // a gate that judged the head's contract would block here.
+      head: { [CONTRACT]: DRAFT_BASE_CONTRACT, [OUTSIDE_FILE]: "notes\n" },
+    });
+
+    const res = await run("check-cli.js", ["--project", dir, ...PAIR]);
+
+    expect(res.code).toBe(0);
+    const out = JSON.parse(res.stdout);
+    expect(out.status).toBe("ok");
+    expect(typeof out.skipReason).toBe("string");
+    expect(out.skipReason.length).toBeGreaterThan(0);
+    expect(out.contractFound).toBe(false);
+    expect(out.contractFrozen).toBe(false);
+    expect(out.reasons).toEqual([]);
+    expect(out.budget).toBeUndefined();
+    expect(out.drift).toBeUndefined();
+    expect(out.trustBase.baseContractFound).toBe(false);
+    expect(out.trustBase.proposals).toContain("contract changed in this pull request");
+  });
+
+  it("fails closed on an empty base contract, never falling back to the head's valid one", async () => {
+    await expectInvalidBaseContractBlocks("", PAIR);
+  });
+
+  it("fails closed on a schema-invalid base contract, never falling back to the head's valid one", async () => {
+    await expectInvalidBaseContractBlocks(SCHEMA_INVALID_CONTRACT, PAIR);
+  });
+
+  it("fails closed on an empty base contract with the frozen requirement on as well", async () => {
+    await expectInvalidBaseContractBlocks("", PAIR_REQUIRE_FROZEN);
+  });
+
+  it("fails closed on a schema-invalid base contract with the frozen requirement on as well", async () => {
+    await expectInvalidBaseContractBlocks(SCHEMA_INVALID_CONTRACT, PAIR_REQUIRE_FROZEN);
+  });
+});
+
+/**
+ * A path in the tree that is spelled like "REF:./PATH" must not change what a
+ * trusted read returns. Git reads "git show main:./x" as either a revision or
+ * a file name, and when a file of that exact name exists it refuses with
+ * "ambiguous argument". Every revision-taking git call here therefore ends
+ * its revisions with "--", and a control file that ls-tree lists but that
+ * cannot be read is could-not-run, never empty text.
+ */
+describe("a file named like a revision does not change a trusted read", { timeout: 60_000 }, () => {
+  it("reads the base config, not the defaults, when the head adds a file named after it", async () => {
+    const dir = repo({
+      base: { [CONTRACT]: MEDIUM_CONSTRAINT_CONTRACT, [CONFIG]: STRICT_BASE_CONFIG },
+      head: {
+        "main:./.intent-guard/config.yaml": "junk\n",
+        [OUT_OF_SCOPE_FILE]: "export const x = 1;\n",
+      },
+    });
+
+    const res = await run("check-cli.js", [
+      "--project", dir, "--base", "main", "--trust-base", "main", "--json",
+    ]);
+
+    expect(res.code).toBe(1);
+    const out = JSON.parse(res.stdout);
+    // The base bands hard-block at 4 and the change scores 12; the defaults
+    // would call the same 12 "proceed".
+    expect(out.drift.action).toBe("hard_block");
+    expect(out.trustBase.configChanged).toBe(false);
+    expect(out.trustBase.proposals).toEqual([]);
+  });
+
+  it("reads the base contract when the head adds a file named after it", async () => {
+    const dir = repo({
+      base: { [CONTRACT]: BASE_CONTRACT },
+      head: {
+        "main:./.intent-guard/intent-contract.yaml": "junk\n",
+        [OUT_OF_SCOPE_FILE]: "export const x = 1;\n",
+      },
+    });
+
+    const res = await run("check-cli.js", [
+      "--project", dir, "--base", "main", "--trust-base", "main", "--json",
+    ]);
+
+    expect(res.code).toBe(1);
+    const out = JSON.parse(res.stdout);
+    expect(out.trustBase.contractChanged).toBe(false);
+    expect(out.trustBase.selfApproval).toBe(false);
+    expect(out.trustBase.proposals).toEqual([]);
+    expect(out.budget.action).toBe("hard_block");
+    expect(JSON.stringify(out.budget)).toContain(OUT_OF_SCOPE_FILE);
+  });
+
+  it("reads the head control files when the head adds files named after them", async () => {
+    const dir = repo({
+      base: { [CONTRACT]: BASE_CONTRACT, [CONFIG]: STRICT_BASE_CONFIG },
+      head: {
+        "HEAD:./.intent-guard/intent-contract.yaml": "junk\n",
+        "HEAD:./.intent-guard/config.yaml": "junk\n",
+        "docs/usage.md": "usage\n",
+      },
+    });
+
+    const res = await run("check-cli.js", [
+      "--project", dir, "--base", "main", "--trust-base", "main", "--json",
+    ]);
+
+    expect(res.code).toBe(0);
+    const out = JSON.parse(res.stdout);
+    expect(out.trustBase.contractChanged).toBe(false);
+    expect(out.trustBase.configChanged).toBe(false);
+    expect(out.trustBase.selfApproval).toBe(false);
+    expect(out.trustBase.proposals).toEqual([]);
+  });
+
+  it("reads an archived contract at the base when the head adds a file named after it", async () => {
+    const archived = `.intent-guard/contracts/${TRUST_PREVIOUS_CONTRACT_ID}.yaml`;
+    const dir = repo({
+      base: {
+        [CONTRACT]: TRUST_CURRENT_CONTRACT,
+        [CONFIG]: STRICT_COVERAGE_BASE_CONFIG,
+        [archived]: TRUST_PREVIOUS_CONTRACT,
+      },
+      head: { [`main:./${archived}`]: "junk\n" },
+    });
+
+    const res = await run("check-cli.js", [
+      "--project", dir,
+      "--trust-base", "main",
+      "--paths", "src/billing/export.ts",
+      "--previous-contract", TRUST_PREVIOUS_CONTRACT_ID,
+      "--json",
+    ]);
+
+    const out = JSON.parse(res.stdout);
+    expect(out.crossSessionDrift).not.toBeNull();
+    expect(out.crossSessionDrift.previous_contract_id).toBe(TRUST_PREVIOUS_CONTRACT_ID);
+  });
+
+  it("is could-not-run when a control file is listed at the base but cannot be read", async () => {
+    const dir = repo({
+      base: { [CONTRACT]: MEDIUM_CONSTRAINT_CONTRACT, [CONFIG]: STRICT_BASE_CONFIG },
+      head: { [OUT_OF_SCOPE_FILE]: "export const x = 1;\n" },
+    });
+    // The tree still names the blob, so ls-tree lists it, but the object is
+    // gone, so the read fails. Empty text here would mean the defaults.
+    const blob = execFileSync("git", ["rev-parse", `main:${CONFIG}`], {
+      cwd: dir,
+      encoding: "utf8",
+    }).trim();
+    unlinkSync(join(dir, ".git", "objects", blob.slice(0, 2), blob.slice(2)));
+
+    const res = await run("check-cli.js", [
+      "--project", dir, "--base", "main", "--trust-base", "main", "--json",
+    ]);
+
+    expect(res.code).toBe(2);
+    expect(res.stderr).toContain(CONFIG);
+    expect(res.stderr).toContain("Nothing was checked");
+    expect(res.stdout).not.toContain('"status":"ok"');
+  });
+
+  it("is could-not-run when the base tree cannot be listed at all", async () => {
+    const dir = repo({
+      base: { [CONTRACT]: MEDIUM_CONSTRAINT_CONTRACT, [CONFIG]: STRICT_BASE_CONFIG },
+      head: { [OUT_OF_SCOPE_FILE]: "export const x = 1;\n" },
+    });
+    // The base commit still resolves, but its root tree is gone, so ls-tree
+    // fails. That is not "the base carries no config".
+    const tree = execFileSync("git", ["rev-parse", "main^{tree}"], {
+      cwd: dir,
+      encoding: "utf8",
+    }).trim();
+    unlinkSync(join(dir, ".git", "objects", tree.slice(0, 2), tree.slice(2)));
+
+    const res = await run("check-cli.js", [
+      "--project", dir, "--trust-base", "main", "--paths", OUT_OF_SCOPE_FILE, "--json",
+    ]);
+
+    expect(res.code).toBe(2);
+    expect(res.stderr).toContain("Nothing was checked");
+    expect(res.stdout).not.toContain('"status"');
   });
 });
 

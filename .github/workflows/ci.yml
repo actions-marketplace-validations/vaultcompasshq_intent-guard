@@ -5,19 +5,28 @@ on:
     branches: [main]
   pull_request:
 
+# Least privilege by default. build-test needs nothing beyond reading the
+# repository; guardrails states its own grants below, which replace this
+# block for that job.
+permissions:
+  contents: read
+
 jobs:
   build-test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: pnpm/action-setup@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          version: 10
+          persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 10.28.0
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
+          check-latest: true
           cache: pnpm
 
       - name: Install
@@ -83,34 +92,42 @@ jobs:
           fi
           echo "Checked $count commit(s) for bot co-author trailers; none found."
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           # Required. The intent gate measures this branch against its merge
           # base, and a shallow checkout has no merge base to diff against.
           # That gate fails closed rather than checking an empty path set,
           # because an empty path set is what a passing gate looks like.
           fetch-depth: 0
 
-      - uses: pnpm/action-setup@v4
-        with:
-          version: 10
-
-      - uses: actions/setup-node@v4
+      # The action needs Node and npm from the caller; nothing else. No pnpm
+      # and no dependency cache: package-manager-cache is off so that a head
+      # whose package.json names npm as its package manager cannot turn a
+      # cache restore on here either.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22
-          cache: pnpm
+          check-latest: true
+          package-manager-cache: false
 
-      - name: Install
-        run: pnpm install --frozen-lockfile
-
+      # NOTHING FROM THE PULL REQUEST RUNS BEFORE THE ACTION IN THIS JOB. No
+      # pnpm install, build, test or repository script: an install runs the
+      # head's own root lifecycle scripts, which could write GITHUB_ENV,
+      # GITHUB_PATH or the runner temp directory before the gates start, and
+      # then the pull request picks the program that judges it. The action
+      # installs the gates itself, at its own pins, outside the workspace.
+      # The install and build belong to the build-test job above. Pinned by
+      # .github/workflows hardening in scripts/tests/release-kind.test.mjs.
       - name: Run the guardrail gates
         id: conductor
-        uses: vaultcompasshq/conductor@45d2ecc2213244408495c22d0b8da1dc0f1ed288 # v0.4.0
+        uses: vaultcompasshq/conductor@815242c75a157a7351acaf0c45274ef251be8289 # v1.4.0
         with:
+          intent-guard-version: 1.13.1
           output: conductor.sarif
 
       - name: Upload the SARIF log
-        uses: github/codeql-action/upload-sarif@99df26d4f13ea111d4ec1a7dddef6063f76b97e9 # v4.37.0
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         # Always: the log is most worth having on the run that failed.
         if: always()
         # The sarif path is published BEFORE the gates run, so on the exit 2

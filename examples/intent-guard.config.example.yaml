@@ -11,7 +11,11 @@ drift:
     warn: 51
     soft_block: 71
     hard_block: 86
-  hard_block_on_critical_constraints: true
+  # hard_block_on_critical_constraints is deprecated (1.13.1) and removed in
+  # 2.0. It never changed anything: a score at or above hard_block already
+  # hard-blocks, whatever the constraint's priority. Setting it still loads,
+  # with a one-line notice on stderr. See
+  # https://github.com/vaultcompasshq/intent-guard/issues/96
 
 coach:
   show_when_score_below: 60

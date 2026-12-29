@@ -48,7 +48,9 @@ or a missing merge base exits 2 rather than gating on an empty path set.
 judged. They are independent, and a pull-request run passes both. Under
 --trust-base a contract or config the head changed is reported and ignored,
 and a contract change that also grants itself a new approval is refused. It
-fails closed the same way: a ref that will not resolve exits 2.`;
+fails closed the same way: a ref that will not resolve exits 2. A run given
+--base without --trust-base prints a warning when the change edits the
+contract, config.yaml or the contracts archive; the exit code is unchanged.`;
 
 // A usage error is not a help request: it goes to stderr and exits non-zero.
 // The offending argument is named when there is one, because "here is the
@@ -189,6 +191,7 @@ const changedPaths = collectChangedPaths({
 const result = checkGate(args.projectRoot, {
   requireFrozen: args.requireFrozen,
   ...(args.trustBase ? { trustBase: args.trustBase } : {}),
+  ...(args.base ? { base: args.base } : {}),
   signals: {
     changedPaths,
     signals: args.signals,
@@ -259,19 +262,38 @@ function proposalLines(): string[] {
   ];
 }
 
+// Non-blocking, so it prints in both branches below: a warning can stand
+// alone on an otherwise-ok run, or sit next to an unrelated blocking reason.
+function warningLines(): string[] {
+  return result.warnings.map((warning) => `  warning: ${warning}`);
+}
+
+// An ok over zero changed paths (an empty diff, or a base that is HEAD)
+// checked no change, and the text line says so rather than reading like an
+// ok over some (2026-11-08 re-grade N2). The JSON is unchanged, byte for
+// byte (gate-parity.test.ts); it already carries no drift on such a run.
+const changedPathCount = changedPaths.length;
+
 if (args.json) {
   console.log(JSON.stringify({ ...result, crossSessionDrift: crossSession }));
 } else if (result.status === "blocked") {
   console.error("✖ Intent Guard gate: BLOCKED");
   for (const reason of result.reasons) console.error(`  - ${reason}`);
   for (const line of proposalLines()) console.error(line);
+  for (const line of warningLines()) console.error(line);
   if (result.drift) {
     console.error("");
     console.error(formatDriftMessage(result.drift));
   }
-} else {
-  console.log("✓ Intent Guard gate: ok");
+} else if (result.skipReason !== undefined) {
+  // Never a check mark: nothing was checked. The JSON status is still ok.
+  console.log("Intent Guard gate: skipped, no contract to check against");
   for (const line of proposalLines()) console.log(line);
+  for (const line of warningLines()) console.log(line);
+} else {
+  console.log(changedPathCount === 0 ? "✓ Intent Guard gate: ok, 0 changed paths judged" : "✓ Intent Guard gate: ok");
+  for (const line of proposalLines()) console.log(line);
+  for (const line of warningLines()) console.log(line);
   if (result.drift && result.drift.action !== "proceed") {
     console.log(`  drift: ${result.drift.action} (${result.drift.overall}/100)`);
   }

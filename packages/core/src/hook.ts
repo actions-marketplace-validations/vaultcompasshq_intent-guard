@@ -4,9 +4,13 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { gitSpawnEnv } from "./git-env.js";
 
 /**
  * Marker written into the generated hook so install can tell its own hook from
@@ -20,7 +24,10 @@ export const CONDUCTOR_HOOK_MARKER = "conductor-managed-pre-commit";
 export interface InstallHookOptions {
   /** Also run vault-guard secret scanning in the generated hook. */
   withVaultGuard?: boolean;
-  /** Overwrite an existing pre-commit hook that Intent Guard did not write. */
+  /**
+   * Overwrite an existing pre-commit hook that Intent Guard did not write, or
+   * a managed one that was edited after install.
+   */
   force?: boolean;
   /**
    * When `core.hooksPath` points outside this repository (e.g. a machine-wide
@@ -35,8 +42,76 @@ export interface InstallHookResult {
   path: string;
   reason?: string;
   withVaultGuard: boolean;
-  /** True when install rewrote local core.hooksPath to `.git/hooks`. */
+  /**
+   * True when install rewrote local core.hooksPath to the repository's own
+   * hooks directory: `.git/hooks` from a main checkout, the common hooks
+   * directory as an absolute path from a linked worktree.
+   */
   localizedHooksPath?: boolean;
+  /** Set with localizedHooksPath: the value core.hooksPath was set to. */
+  hooksPathSetTo?: string;
+  /** With reason hook_write_failed: the file system error, code and message. */
+  error?: string;
+  /**
+   * Set with localizedHooksPath: the hooks directory core.hooksPath pointed
+   * at before, as an absolute path. Its hooks no longer run in this
+   * repository.
+   */
+  previousHooksPath?: string;
+  /**
+   * True when --force rewrote a managed hook that had been edited after
+   * install, so the edits are gone.
+   */
+  discardedEdits?: boolean;
+}
+
+/**
+ * Whether a hook file is one this tool wrote: its second line, right after
+ * the shebang, is the managed marker header exactly. A marker anywhere else
+ * (a comment in a hand-written hook that mentions it) does not count.
+ */
+function isManagedHook(contents: string): boolean {
+  const lines = contents.split("\n");
+  return lines[0]?.startsWith("#!") === true && lines[1] === `# ${CONDUCTOR_HOOK_MARKER}`;
+}
+
+/**
+ * Whether a managed hook is exactly what this version renders, with or
+ * without vault-guard. Anything else was edited after install, or written by
+ * an older version, and is never rewritten without --force.
+ */
+function isUneditedManagedHook(contents: string): boolean {
+  return contents === renderPreCommitHook(false) || contents === renderPreCommitHook(true);
+}
+
+/**
+ * Put a hook file back as it was before install touched it: its old bytes
+ * and mode, or no file at all when there was none. Best effort: install
+ * reports its own failure either way.
+ */
+function restoreHook(hookPath: string, previous: { bytes: Buffer; mode: number } | null): void {
+  try {
+    if (previous === null) {
+      rmSync(hookPath, { force: true });
+    } else {
+      writeFileSync(hookPath, previous.bytes);
+      chmodSync(hookPath, previous.mode);
+    }
+  } catch {
+    // Nothing more can be done from here.
+  }
+}
+
+/**
+ * Whether a hook is a managed one whose only visible difference is its line
+ * endings or a byte-order mark: the header is there, read with CRLF turned
+ * to LF and a leading BOM dropped. Still refused, under its own reason, so
+ * the message can say what actually differs.
+ */
+function hasManagedHeaderWithOtherLineEndings(contents: string): boolean {
+  const bom = String.fromCodePoint(0xfeff);
+  const normalized = (contents.startsWith(bom) ? contents.slice(bom.length) : contents).replace(/\r\n/g, "\n");
+  return normalized !== contents && isManagedHook(normalized);
 }
 
 export interface ResolvedHooksDir {
@@ -53,36 +128,79 @@ function isPathInside(parent: string, child: string): boolean {
   return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
 }
 
+/** A real path when the path exists, the resolved path otherwise. */
+function realOrResolved(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
+/**
+ * The hooks directory git uses in `projectRoot` when core.hooksPath is not
+ * set, from `git rev-parse --git-path hooks`: `.git/hooks` in a main
+ * checkout, and the common git directory's `hooks` in a linked worktree,
+ * whose `.git` is a file (the 2026-11-08 re-grade's N1). Null when git does
+ * not answer.
+ */
+function defaultGitHooksDir(projectRoot: string): { hooksDir: string; display: string } | null {
+  const result = spawnSync("git", ["rev-parse", "--git-path", "hooks"], {
+    cwd: projectRoot,
+    env: gitSpawnEnv(),
+    encoding: "utf8",
+  });
+  const out = result.status === 0 ? result.stdout.trim() : "";
+  if (!out) return null;
+  return { hooksDir: resolve(projectRoot, out), display: `${out}/pre-commit`.replace(/\\/g, "/") };
+}
+
+/**
+ * The repository's own hooks directory whatever core.hooksPath says: the
+ * common git directory's `hooks`, the same directory for the main checkout
+ * and every linked worktree. Null when git does not answer.
+ */
+function ownGitHooksDir(projectRoot: string): string | null {
+  const result = spawnSync("git", ["rev-parse", "--git-common-dir"], {
+    cwd: projectRoot,
+    env: gitSpawnEnv(),
+    encoding: "utf8",
+  });
+  const out = result.status === 0 ? result.stdout.trim() : "";
+  return out ? join(resolve(projectRoot, out), "hooks") : null;
+}
+
 /**
  * Resolve the directory Git uses for hooks in this repo, matching doctor.
  * Only consults `core.hooksPath` when `projectRoot` is a usable git work tree
  * (avoids inheriting a machine-wide hooksPath into bare test fixtures).
+ * Without core.hooksPath, git is asked for the directory, so a linked
+ * worktree gets the common one.
  */
 export function resolveGitHooksDir(projectRoot: string): ResolvedHooksDir {
-  const defaultDir = join(projectRoot, ".git", "hooks");
+  const fallback: ResolvedHooksDir = {
+    hooksDir: join(projectRoot, ".git", "hooks"),
+    displayHookPath: ".git/hooks/pre-commit",
+    hooksPathConfig: null,
+  };
   const inside = spawnSync("git", ["rev-parse", "--is-inside-work-tree"], {
     cwd: projectRoot,
+    env: gitSpawnEnv(),
     encoding: "utf8",
   });
-  if (inside.status !== 0) {
-    return {
-      hooksDir: defaultDir,
-      displayHookPath: ".git/hooks/pre-commit",
-      hooksPathConfig: null,
-    };
-  }
+  if (inside.status !== 0) return fallback;
 
   const result = spawnSync("git", ["config", "--get", "core.hooksPath"], {
     cwd: projectRoot,
+    env: gitSpawnEnv(),
     encoding: "utf8",
   });
   const hooksPath = result.stdout?.trim() || "";
   if (!hooksPath) {
-    return {
-      hooksDir: defaultDir,
-      displayHookPath: ".git/hooks/pre-commit",
-      hooksPathConfig: null,
-    };
+    const asked = defaultGitHooksDir(projectRoot);
+    return asked
+      ? { hooksDir: asked.hooksDir, displayHookPath: asked.display, hooksPathConfig: null }
+      : fallback;
   }
 
   const hooksDir = isAbsolute(hooksPath)
@@ -204,11 +322,15 @@ export function renderPreCommitHook(withVaultGuard = false): string {
 
 /**
  * Install the Intent Guard pre-commit hook into the repository at projectRoot.
- * Refuses to clobber a foreign hook it did not write unless force is set.
+ * Refuses, unless force is set, to replace a hook it did not write (no
+ * managed header line) or a managed hook edited after install (not byte-equal
+ * to a rendered script). A refusal changes nothing.
  *
  * When a machine-wide `core.hooksPath` points outside this repo, defaults to
  * setting local `core.hooksPath=.git/hooks` so install does not overwrite a
- * shared hooks directory (common with global vault-guard installs).
+ * shared hooks directory (common with global vault-guard installs). That is
+ * done only after the ownership check passes, and the result names the
+ * directory whose hooks stop running here (previousHooksPath).
  */
 export function installPreCommitHook(
   projectRoot: string,
@@ -231,7 +353,7 @@ export function installPreCommitHook(
   const insideWorkTree = spawnSync(
     "git",
     ["rev-parse", "--is-inside-work-tree"],
-    { cwd: projectRoot, encoding: "utf8" },
+    { cwd: projectRoot, env: gitSpawnEnv(), encoding: "utf8" },
   );
   const usableGit = insideWorkTree.status === 0;
 
@@ -243,56 +365,126 @@ export function installPreCommitHook(
         hooksPathConfig: null,
       };
 
-  if (
+  // The repository's own hooks directory, the target of a localization. In
+  // a linked worktree it is outside the worktree, so a core.hooksPath that
+  // already names it is not a shared directory to localize away from.
+  const ownHooksDir = (usableGit ? ownGitHooksDir(projectRoot) : null) ?? join(gitDir, "hooks");
+  const namesOwnHooksDir = realOrResolved(resolved.hooksDir) === realOrResolved(ownHooksDir);
+
+  // Decided here, acted on only after the ownership check below: a refused
+  // install changes nothing, core.hooksPath included.
+  const localize =
     usableGit &&
     preferLocal &&
-    resolved.hooksPathConfig &&
-    !isPathInside(projectRoot, resolved.hooksDir)
-  ) {
-    const localize = spawnSync(
-      "git",
-      ["config", "core.hooksPath", ".git/hooks"],
-      { cwd: projectRoot, encoding: "utf8" },
-    );
-    if (localize.status !== 0) {
-      return {
-        installed: false,
-        path: join(resolved.hooksDir, "pre-commit"),
-        reason: "hooks_path_localize_failed",
-        withVaultGuard,
-      };
-    }
-    localizedHooksPath = true;
+    resolved.hooksPathConfig !== null &&
+    !namesOwnHooksDir &&
+    !isPathInside(projectRoot, resolved.hooksDir);
+  const previousHooksDir = resolved.hooksDir;
+  if (localize) {
+    // From a main checkout the value stays `.git/hooks`, as before. From a
+    // linked worktree a relative value would be read against the worktree,
+    // whose `.git` is a file, so it is the absolute common hooks directory.
+    const relativeOwn = relative(realOrResolved(projectRoot), realOrResolved(ownHooksDir)).replace(/\\/g, "/");
+    const value = relativeOwn === ".git/hooks" ? ".git/hooks" : ownHooksDir;
     resolved = {
-      hooksDir: join(gitDir, "hooks"),
-      displayHookPath: ".git/hooks/pre-commit",
-      hooksPathConfig: ".git/hooks",
+      hooksDir: ownHooksDir,
+      displayHookPath: `${value}/pre-commit`.replace(/\\/g, "/"),
+      hooksPathConfig: value,
     };
   }
 
   const hookPath = join(resolved.hooksDir, "pre-commit");
 
-  if (existsSync(hookPath) && !options.force) {
-    const existing = readFileSync(hookPath, "utf8");
-    if (!existing.includes(CONDUCTOR_HOOK_MARKER)) {
-      return {
-        installed: false,
-        path: hookPath,
-        reason: "existing_hook_not_managed",
-        withVaultGuard,
-        localizedHooksPath,
-      };
+  let discardedEdits = false;
+  // The bytes and mode of the hook being replaced, kept so a failure after
+  // the write can put it back.
+  let previous: { bytes: Buffer; mode: number } | null = null;
+  if (existsSync(hookPath)) {
+    const bytes = readFileSync(hookPath);
+    previous = { bytes, mode: statSync(hookPath).mode & 0o7777 };
+    const existing = bytes.toString("utf8");
+    if (hasManagedHeaderWithOtherLineEndings(existing)) {
+      if (!options.force) {
+        return {
+          installed: false,
+          path: hookPath,
+          reason: "managed_hook_line_endings",
+          withVaultGuard,
+        };
+      }
+      discardedEdits = true;
+    } else if (!isManagedHook(existing)) {
+      if (!options.force) {
+        return {
+          installed: false,
+          path: hookPath,
+          reason: "existing_hook_not_managed",
+          withVaultGuard,
+        };
+      }
+    } else if (!isUneditedManagedHook(existing)) {
+      if (!options.force) {
+        return {
+          installed: false,
+          path: hookPath,
+          reason: "managed_hook_edited",
+          withVaultGuard,
+        };
+      }
+      discardedEdits = true;
     }
   }
 
-  mkdirSync(resolved.hooksDir, { recursive: true });
-  writeFileSync(hookPath, renderPreCommitHook(withVaultGuard), "utf8");
-  chmodSync(hookPath, 0o755);
+  // The hook is written first and core.hooksPath changed last, so a write
+  // that fails (a read-only hooks directory or hook file, or a hooks path
+  // that runs through a file) is a refusal that has changed nothing, and
+  // core.hooksPath never points at a directory with no hook in it. The
+  // error itself is returned, so the message names the real cause.
+  try {
+    mkdirSync(resolved.hooksDir, { recursive: true });
+    writeFileSync(hookPath, renderPreCommitHook(withVaultGuard), "utf8");
+    chmodSync(hookPath, 0o755);
+  } catch (err) {
+    // A failed chmod after a successful write leaves the new bytes in
+    // place, so the old ones go back; a failed open wrote nothing.
+    restoreHook(hookPath, previous);
+    return {
+      installed: false,
+      path: hookPath,
+      reason: "hook_write_failed",
+      error: err instanceof Error ? err.message : String(err),
+      withVaultGuard,
+    };
+  }
+
+  if (localize) {
+    const localized = spawnSync(
+      "git",
+      ["config", "core.hooksPath", resolved.hooksPathConfig as string],
+      { cwd: projectRoot, env: gitSpawnEnv(), encoding: "utf8" },
+    );
+    if (localized.status !== 0) {
+      // Git still reads the shared directory, so the hook just written here
+      // would never run: put back what was there before.
+      restoreHook(hookPath, previous);
+      return {
+        installed: false,
+        path: join(previousHooksDir, "pre-commit"),
+        reason: "hooks_path_localize_failed",
+        withVaultGuard,
+      };
+    }
+    localizedHooksPath = true;
+  }
 
   return {
     installed: true,
     path: hookPath,
     withVaultGuard,
     localizedHooksPath,
+    ...(localizedHooksPath
+      ? { previousHooksPath: previousHooksDir, hooksPathSetTo: resolved.hooksPathConfig as string }
+      : {}),
+    ...(discardedEdits ? { discardedEdits } : {}),
   };
 }

@@ -7,11 +7,1265 @@ Format based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Added
+
+- `pnpm dogfood:local`, a maintainer script that runs `check --paths` from the CLI built in the working tree over a checked-in corpus (changed paths from ten public commits, plus hand-written edges) and, with `--compare`, exits non-zero with a per-case difference when a verdict, a judged path or a message differs from the recorded baseline (issue 94). It installs nothing and only reads the corpus. Nothing shipped in the package changes.
+
 ### Changed
 
+- The CI gate pin and the intent-guard devDependency move to intent-guard 1.13.1, and the README Action example pins the v1.13.1 commit.
+- The guardrails job in CI runs the conductor Action at v1.3.1 (from v1.2.0), and the other family devDependencies move to what that release defaults to: conductor 1.3.1, dep-guard 0.23.1 and vault-guard 1.15.4. Nothing shipped in the package changes.
+- The guardrails job in CI runs the conductor Action at v1.4.0 (from v1.3.1), the conductor devDependency moves to 1.4.0, and the vault-guard devDependency moves to 1.15.5, one patch past the 1.15.4 that conductor 1.4.0 defaults to. dep-guard stays at 0.23.1. Nothing shipped in the package changes.
+- The development-only vite floor moves to 7.3.8 (GHSA-p4f5-76q4-ffq7, a network-exposed dev server permits remote code execution); the lockfile resolves vite 7.3.8. vite is used only by the test runner. Nothing shipped in the package changes.
+- `pnpm lint` checks the citations in docs/INVARIANTS.md (issue 172). Code there is now cited by name and tests by title instead of by line number, and in the citation forms CONTRIBUTING.md lists, a name or title that its file does not have, or a line number, fails the lint. Other wordings can pass unread, and the check shows that a cited name exists, not that it is the right one. Citations that had drifted to the wrong line now name the code their sentence describes. Nothing shipped in the package changes.
+
+## [1.13.1] - 2026-12-20
+
+This is a patch release (1.13.1) under docs/release/stability-policy.md.
+Nothing changes what blocks: every change that passed on 1.13.0 passes,
+every change that blocked still blocks, with the same exit code. No JSON
+output changes shape, the contract schema does not change, and every
+config file that was accepted is still accepted. What a user can see:
+a config file refused for unknown keys now gets one message naming every
+unknown key and the fix (still exit 2); a config file that sets
+`drift.hard_block_on_critical_constraints` gets one deprecation notice on
+stderr, once per file per run; and `intent-guard init` no longer writes
+that key. The rest of the release is tests and the 1.13.0 pin follow-up.
+
+On the deprecation and the stability policy: the policy says a deprecated
+flag or command gets one minor release with warnings, then removal in the
+next major. This deprecation starts warning in a patch, 1.13.1, rather
+than at the start of a minor. The key is not removed before 2.0, and every
+release from 1.13.1 until then carries the warning, so it still warns for
+at least one minor release line before removal. Upgrading from 1.13.0
+needs no change; to silence the notice, delete the key, which never had an
+effect.
+
+### Changed
+
+- The CI gate pin and the intent-guard devDependency move to intent-guard 1.13.0, and the README Action example pins the v1.13.0 commit, with the README and docs/INVARIANTS.md lines that name it. The conductor, dep-guard and vault-guard pins are unchanged.
+
+- Four match-strength tests asserted inside a loop over a findings list that was empty, so those assertions never ran (issue 208). The partial-constraint test now uses an input with a real partial finding on a blocking source (`user-stated`) and pins it exactly; the three "not strong" tests now pin the empty list itself. A sweep of the other core tests for the same shape found no other loop over a list that is empty. No source change.
+
+### Fixed
+
+- A config file the schema refuses for unknown keys now says, in one message, the file, every unknown key by full path (not only the first), the keys each affected block accepts, and the fix. A refused `.conductor/config.yaml`, the pre-1.3.0 state directory name, also says that Intent Guard read it as its own config and how to resolve that: move it out of `.conductor/` if it belongs to another tool, or remove the keys and `git mv .conductor .intent-guard` if it is Intent Guard's. Found on a repository whose legacy `.conductor/config.yaml` carried integration blocks for other tools. Which files are accepted and the exit code (2) are unchanged.
+
+### Deprecated
+
+- `drift.hard_block_on_critical_constraints` in `.intent-guard/config.yaml` is deprecated and will be removed in 2.0 (issue 96, owner's ruling 2026-12-19). It never had an effect: `true` and `false` give the same score, action and exit code, because a score at or above `drift.thresholds.hard_block` already hard-blocks. It is still accepted and still checked to be a boolean; a config file that sets it now prints one line on stderr, once per file per run, saying so and pointing at `drift.thresholds.hard_block`. The notice is not a finding and changes no JSON output and no exit code. `intent-guard init` no longer writes the key, and the example config no longer sets it. The `ConductorConfig` field and the `scoreDrift` option keep their types and are marked `@deprecated`.
+
+## [1.13.0] - 2026-12-18
+
+This is a minor release (1.13.0) under docs/release/stability-policy.md,
+not a patch, because it changes what blocks and adds an optional output
+field. A strong constraint match whose source is `continue-rules` or
+`kiro-steering` used to soft-block (exit 1) and is now reported as
+advisory, as the other prose sources already were. Nothing that passed
+before now blocks, the contract schema does not change, and every
+contract that was valid stays valid. No loader writes those two sources
+into a contract today, so only a contract that lists one by hand is
+affected. The new field is `advisory: true` on a capped finding in
+`finding_details`. The rest of the release is tests, one Action step
+version move, and CI pin moves.
+
+Upgrading from 1.12.0: if a contract lists a constraint with
+`source: continue-rules` or `source: kiro-steering` that you rely on to
+block, re-record it as `user-stated`, or promote it with
+`intent-guard correct --promote`, which records `source: user-correction`.
+A consumer that told a capped finding from a blocking one by the
+`advisory ` message prefix can read `advisory: true` on the finding
+instead; the prefix is unchanged in this release.
+
+### Changed
+
+- SECURITY.md names 1.13.x as the supported minor.
+
+- Tests now pin the blocking half of the prose-source table (`user-stated`, `user-correction`, `superpowers-spec`, `project-spec`), check that table against the contract schema's `source` enum, and pin that an unknown or inherited-name source handed to `scoreDrift` still blocks and that a partial prose match carries no `advisory` mark. No source change.
+
+- A strong constraint match from `continue-rules` or `kiro-steering` is capped at advisory, the same as `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, and cursor rules. A contract that already lists such a constraint stops blocking on it; re-record it as `user-stated` or promote it with `correct --promote` to keep it blocking. The prose-source table is an exhaustive partition of `ConstraintSource`, so a source that is not classified there fails to compile. A capped finding now carries `advisory: true` on `finding_details`, so a consumer does not have to key on the message prefix. `scoreDrift`, when handed a contract that was not schema-validated, scores a priority outside `critical`, `high`, `medium`, and `low` as critical, and never writes it into a message that starts with `advisory `. A contract file with such a priority is still rejected when it is loaded (issues 95 and 114).
+
+- The composite Action's setup-node step moves from v6.4.0 to v7.2.0 (pinned by SHA). Both run on node24 and the step still installs Node 22, so callers see no change in inputs, outputs or runner requirements.
+- The CI gate pin and the intent-guard devDependency move to intent-guard 1.12.0, and the README Action example pins the v1.12.0 commit, with the README and docs/INVARIANTS.md lines that name it. The conductor, dep-guard and vault-guard pins are unchanged.
+
+## [1.12.0] - 2026-12-13
+
+This is a minor release (1.12.0) under docs/release/stability-policy.md,
+not a patch, because it can newly block a change that passed before:
+`allow_new_dependencies: false` "reports more dependency files, so it can
+newly block you". A contract with that field set to false that passed a
+change to one of the files 1.11.0 missed (the list is in the Fixed entry
+below) now soft-blocks it (exit 1). Every name matched before still
+matches, nothing that blocked stops blocking, and the contract schema does
+not change. The rest of the release is CI hardening, documentation, and CI
+pin moves.
+
+### Changed
+
+- SECURITY.md names 1.12.x as the supported minor.
+
+- The CI conductor action pin and the @vaultcompass/conductor devDependency move to 1.2.0. The gate devDependencies stay at dep-guard 0.22.1, vault-guard 1.15.0 and intent-guard 1.11.0, the versions conductor 1.2.0 installs by default.
+- The CI `guardrails` job no longer sets up pnpm, restores a dependency cache or runs `pnpm install` before the conductor action, so no code from the pull request runs in that job before the gates (the 2026-12-09 audit's M2). The action installs the gates itself; dependencies are installed in the build-test job, which this job does not share a runner with. A workflow test now fails if a step that is not a checkout, a setup-node with no cache, or the co-author trailer check comes before the conductor action in any job.
+- The CI conductor action pin and the @vaultcompass/conductor devDependency move to 1.0.0, and the gate devDependencies move to dep-guard 0.22.1, vault-guard 1.15.0 and intent-guard 1.11.0, the versions conductor 1.0.0 installs by default.
+- The CI gate pin and the intent-guard devDependency move to intent-guard 1.11.0. The conductor, dep-guard and vault-guard pins are unchanged.
+- Documentation only, from the 2026-12-09 docs audit (no behaviour change). The README's workflow example pins the Action by full commit SHA with the tag as a comment, as conductor's README advises. SECURITY.md names 1.11.x as the supported minor. One link in an old CHANGELOG entry follows the renamed CONTRIBUTING.md heading.
+
+### Fixed
+
+- **`allow_new_dependencies: false` reports more dependency files, so it can
+  newly block you (the 2026-12-09 audit's L1).** 1.11.0 still passed, with no
+  violation and no note, the split requirements files named the other way
+  round, pip constraints files, files further down a `requirements/`
+  directory, pnpm's alternative manifest names, the package manager files
+  that can add or redirect a dependency without touching a manifest, and
+  Deno's manifest and lockfile. It now also reports any `.txt` or `.in` file
+  whose stem contains `requirements` as a whole word (`dev-requirements.txt`,
+  `test-requirements.txt`, `test_requirements.in`); any `.txt` file whose
+  stem contains `constraints` the same way (`constraints.txt`,
+  `dev-constraints.txt`); `pylock.toml` and `pylock.<name>.toml` with no
+  dot in the name, as the PyPA file name rule states; a `.txt`
+  or `.in` file at any depth under a `requirements/` directory
+  (`requirements/prod/base.txt`), where 1.11.0 matched only a file directly
+  inside it; `package.yaml` and `package.json5`; `.npmrc`, `.pnpmfile.cjs`
+  and `.yarnrc.yml`; and `deno.json`, `deno.jsonc` and `deno.lock`. Every
+  name matched before still matches. A contract with
+  `allow_new_dependencies: false` that passed a change to one of these files
+  now soft-blocks it (exit 1); an edit to `.npmrc` that changes nothing about
+  dependencies is reported too. Approve the change by setting the field to
+  true or leaving it out, as for any other dependency file. Nothing changes
+  when the field is true or unset, the contract schema does not change, and
+  the violation is the same `allow_new_dependencies` soft block naming the
+  files, its message now saying "dependency file(s)" where it said
+  "dependency manifest(s)". Other ecosystems (.NET, Swift, Dart, Elixir, conda, vcpkg) and other
+  package manager configuration (`pip.conf`, `uv.toml`, `bunfig.toml`, Yarn
+  1's `.yarnrc`) are still not on the list, and
+  [the reference](./docs/cli-reference.md#dependency-files) says so. Each
+  name and pattern has a test, with near-miss names that must not match, and
+  the test that pins the documented table to the tested list covers the new
+  rows.
+
+## [1.11.0] - 2026-12-08
+
+This is a minor release (1.11.0) under docs/release/stability-policy.md,
+not a patch, because it can newly block a change that passed before:
+`allow_new_dependencies: false` now reports more dependency files. A
+contract with that field set to false that passed an edit to one of the
+manifests or lockfiles the rule missed (the list is in the first entry
+below) now soft-blocks it (exit 1). The 20 file names matched before still
+match, nothing that blocked stops blocking, and the contract schema does not
+change. The rest of the release is documentation, tests that pin existing
+behaviour, and CI pin moves.
+
+### Fixed
+
+- **`allow_new_dependencies: false` now reports the dependency files it
+  passed before, so it can newly block you.** The rule matched a closed set
+  of 20 file names, and an edit to any other manifest or lockfile of the same
+  ecosystems passed with no violation and no note, while the reference said
+  any manifest edit flags. It now also reports `npm-shrinkwrap.json` and
+  `pnpm-workspace.yaml`; `Pipfile`, `Pipfile.lock`, `uv.lock`, `pdm.lock`,
+  `setup.py`, `setup.cfg`, `requirements-dev.txt` and every other
+  `requirements*.txt` or `requirements*.in`, and a `.txt` or `.in` file
+  directly inside a `requirements/` directory; `build.gradle.kts`,
+  `settings.gradle`, `settings.gradle.kts` and `libs.versions.toml`;
+  `go.work` and `go.work.sum`; and `*.gemspec`. The 20 names matched before
+  still match. A contract with `allow_new_dependencies: false` that passed a
+  change to one of these files now soft-blocks it (exit 1); approve the
+  change by setting the field to true or leaving it out, as for any other
+  dependency file. The name is still compared with the whole last path
+  segment at any depth, ignoring case, so `package.json.bak` and a directory
+  named `go.mod` are not matched. No ecosystem was added: .NET, Deno, Swift
+  and others are not on the list, and the reference now says so. Each name
+  has a test, at the repository root and nested, with near-miss names that
+  must not match.
+
+### Documentation
+
+- **The files `allow_new_dependencies` watches are listed, in one place.**
+  `docs/cli-reference.md` has a "Dependency files" section with the exact
+  list and how a path is compared with it; the README, the budget table and
+  the contract schema's field description point to it. A test fails when the
+  documented table and the tested list differ.
+- **`hard_block_on_critical_constraints` is documented as what it is: a
+  setting that is accepted and currently changes nothing.** A drift score at
+  or above the `hard_block` threshold already hard-blocks whatever the
+  constraint's priority, and a critical constraint violation that scores
+  lower is not raised to a hard block, so `true` and `false` give the same
+  result. `docs/cli-reference.md`, the drift-guard `SKILL.md` (its
+  description and its score table) and
+  `examples/intent-guard.config.example.yaml` each said or implied that the
+  setting controls a hard block on critical constraints; they now say it does
+  nothing and link to
+  [issue 96](https://github.com/vaultcompasshq/intent-guard/issues/96),
+  where giving it an effect or removing it is still open. No behaviour
+  changed, and the key is still accepted, so existing config files load as
+  before.
+- `docs/INVARIANTS.md` gains a section for the pull-request property that
+  under `--trust-base` the contract judged is the base's and only the base's,
+  with and without `--no-require-frozen`, and names the list
+  `allow_new_dependencies` matches.
+
+### Tests
+
+- The verdict of `check --base <ref> --trust-base <ref> --no-require-frozen`
+  is pinned. No test asserted the exit code, or which contract was judged,
+  for that flag pair. Nine tests in `packages/skill/tests/trust-base.test.ts`
+  now do: an unfrozen base contract passes a change inside its
+  `allowed_paths` and blocks one outside, naming the file; a head that widens
+  that contract is still judged by the base's; a contract that exists only
+  on the head is not judged (exit 0 with a `skipReason`); and an empty or
+  schema-invalid base contract blocks with exit 1 and a reason beginning
+  `Intent contract is invalid`, with the frozen requirement on or off. No
+  behaviour changed.
+
+### Changed
+
+- The CI conductor action pin and the @vaultcompass/conductor devDependency move to 0.19.2, and the CI gate pin and the gate devDependencies move to dep-guard 0.21.0 and vault-guard 1.13.6, the versions conductor 0.19.2 installs by default.
+- The CI conductor action pin and the @vaultcompass/conductor devDependency move to 0.19.1, and the vault-guard devDependency moves to 1.13.5 where the repository carries one. conductor 0.19.1 installs vault-guard 1.13.5 by default.
+- The CI conductor action pin and the @vaultcompass/conductor devDependency move to 0.19.0, and the CI gate pin and the gate devDependencies move to dep-guard 0.20.1, vault-guard 1.13.4 and intent-guard 1.10.6, the versions conductor 0.19.0 expects.
+- The CI gate pin and the intent-guard devDependency move to intent-guard 1.10.6. The conductor, dep-guard and vault-guard pins are unchanged.
+- The CI conductor action pin and the @vaultcompass/conductor devDependency move to 0.18.1, and the dep-guard and vault-guard devDependencies move to 0.20.0 and 1.13.3, the versions conductor 0.18.1 expects on a push run.
+
+## [1.10.6] - 2026-11-09
+
+### Fixed
+
+- **A possessive with any of 31 apostrophe glyphs names the file, with
+  combining marks and in the plural.** Each of these blocked in 1.9.0 and
+  blocks again, so it can newly block you: `Do not change the Payments`
+  followed by U+02BC, U+02B9, U+A78C, U+02C8, U+0374 or U+A78B and
+  ` ledger` against `src/Payments.ts` (a plural possessive whose glyph is
+  a Unicode letter); `Do not change PaymentProcessor` followed by U+02BB,
+  U+02BD, U+05F3, U+1FBF, U+1FBD, U+02EE, U+0313, U+2033, U+275C, U+FE10,
+  U+1FFD, U+1FEF, U+0343, U+0374, U+A78B or U+275B and `s retry logic`
+  against `src/PaymentProcessor.ts`, also in a code span, italic, bold,
+  uppercase or a CRLF line (U+1FFD, U+1FEF, U+0343 and U+0374 are the
+  canonical equivalents of U+00B4, the backtick, U+0313 and U+02B9; U+A78B
+  is the capital saltillo); and any of the 31 glyphs followed by a
+  combining mark, or by an `s` followed by one (`'` with U+0300 or
+  U+0307, U+2019 with U+0301). The 1.10.5 entry said a possessive names
+  the file "with any apostrophe glyph people type for one"; it named the
+  file only with the fifteen glyphs it listed, a combining acute only after
+  ASCII, and for four of those glyphs never in the plural. That entry now
+  says which glyphs it covered. The test of the glyph class is now generated
+  from the test's own list of the class: every glyph, bare and with each of
+  three combining marks, with every `s`, singular and plural, in plain,
+  code span, italic, bold, sentence-end, CRLF and uppercase contexts, plus
+  generated look-alike controls; and the source's set must equal that list.
+  Not restored in this release, as in the 1.10.2 list, still a pass where
+  1.9.0 blocked: a possessive whose apostrophe is a glyph outside the 31
+  (U+2034 triple prime, U+02BE and U+02BF half rings, a combining mark
+  written alone, among others), and a combining mark between the name and
+  the apostrophe.
+- **`hook install` works in a linked worktree.** In a worktree made with
+  `git worktree add`, whose `.git` is a file, install now asks git for the
+  hooks directory (`git rev-parse --git-path hooks`) and writes the hook
+  into the common hooks directory that every worktree of the repository
+  shares, where git runs it; `doctor` reads the same directory. It used to
+  refuse there as `hook_write_failed` and blame read-only permissions. With
+  a machine-wide `core.hooksPath`, install from a linked worktree sets
+  `core.hooksPath` to the absolute common hooks directory, which works from
+  every checkout, and says the value it set (`hooksPathSetTo` in the JSON).
+  Because that value is absolute, moving or renaming the repository
+  directory leaves `core.hooksPath` naming the old path, and git then runs
+  no hook; after a move, run `git worktree repair` if the worktrees need it
+  and re-run `hook install` from a linked worktree, which sets the new
+  path. A write that still fails reports the file system's own error
+  (`error` in the JSON, and in the `--human` message) instead of guessing
+  at permissions. Not handled: a relative `core.hooksPath` of `.git/hooks`
+  (what a main-checkout install sets) runs no hook in a linked worktree,
+  and install there is refused with `ENOTDIR` as the cause.
+- **`check` says when it judged no changed path.** A run with a contract
+  and nothing to judge (no `--paths`, an empty `--staged`, or a `--base`
+  with no difference) prints `Intent Guard gate: ok, 0 changed paths
+  judged` instead of the bare ok line. The `--json` output is unchanged.
+
+## [1.10.5] - 2026-11-07
+
+### Changed
+
+- The CI and devDependency gate pins move to dep-guard 0.18.2 (the version
+  conductor 0.18.0 expects on a push run), intent-guard 1.10.4 and vault-guard
+  1.13.1, and the vault-guard integration sample and its README now install
+  vault-guard 1.13.1.
+- The CI conductor action pin and the @vaultcompass/conductor devDependency move to 0.18.0.
+- The release workflow creates the GitHub Release in its own job,
+  `github-release`, which runs after the publish job succeeds and holds
+  `contents: write` and nothing else. The publish job drops to
+  `contents: read` plus `id-token: write`. A failed Release step can now
+  be re-run on its own, without re-running the publish job, whose artifact
+  download fails once the packed tarballs' one-day retention has passed.
+
+### Security
+
+- A dependency build script runs only when that package is named in
+  `onlyBuiltDependencies` in `pnpm-workspace.yaml`. Nothing is named there.
+  esbuild ships an optional platform package, and the suite passes without
+  running its install script.
+- The supported-versions table names the latest published minor.
+- Workflow wiring tests now fail, in every workflow under
+  `.github/workflows`, a top-level permission grant past `contents: read`
+  (a workflow with a step that uses CodeQL's `upload-sarif` or `analyze`
+  action may also grant `security-events: write`), a job that publishes a
+  package in any `run:` value, one-line or block (`npm publish` with any
+  flags before `publish`, `pnpm publish` or `yarn npm publish`), outside
+  the `npm-publish` environment, an action reference that is not a
+  40-character commit SHA, or a checkout whose parsed
+  `persist-credentials` is not `false` (a comment never counts).
+
+### Fixed
+
+- A possessive names the file with any of these apostrophe glyphs (ASCII,
+  U+2019, U+2018, U+02BC, U+00B4, U+2032, U+FF07, a backtick, U+201B,
+  U+02B9, U+055A, U+A78C, U+2035, U+FF40, U+02C8, or an ASCII apostrophe
+  with a combining acute U+0301) and with an uppercase or fullwidth S, as
+  in 1.9.0: `PaymentProcessor's` written with any of them, or `ROUTER'S`
+  against `ROUTER.ts`, blocks again. A lone backtick inside emphasis is
+  read as literal text. Corrected after release: this entry said "any
+  apostrophe glyph people type for one"; other glyphs, other combining
+  marks, and a plural with U+02BC, U+02B9, U+A78C or U+02C8 still passed
+  where 1.9.0 blocked. See 1.10.6.
+- The Action no longer says `gate ok` when nothing was checked: with no
+  contract and `require-frozen: false` its last line says the run was
+  skipped and nothing was checked, with the reason, in text and
+  `json-output` mode alike, and the step still exits 0.
+- `hook install` checks that it owns the existing hook before it changes
+  anything, so a refused install leaves both the hook and
+  `core.hooksPath` as they were. When it does localize `core.hooksPath`,
+  the JSON carries `previousHooksPath` and `--human` names the shared
+  hook that no longer runs in the repository. A hook is its own only by
+  the managed header line.
+- `hook install` refuses, with exit 1, to rewrite a managed hook that
+  differs from the script this version writes (edited, or written by an
+  older version), and says how to proceed; `--force` rewrites it and says
+  the edits are discarded. A managed hook whose line endings differ (CRLF
+  or a byte-order mark) is refused with a message that says so and how to
+  fix it. Reinstalling over an unedited hook is unchanged.
+- `hook install` writes the hook before it changes `core.hooksPath`. A
+  hook that cannot be written (a read-only hooks directory or hook file,
+  with or without `--force`) is a refusal with exit 1 and a plain message,
+  and nothing is changed; if `core.hooksPath` then cannot be set, the hook
+  file is put back as it was.
+
+## [1.10.4] - 2026-11-01
+
+A fix-forward release from the 2026-11-01 cohesion audit. It restores two
+file-name classes that 1.9.0 blocked and 1.10.3 still passed, says so when
+the gate checked nothing, and corrects a claim in the 1.10.3 entry.
+
+### Security
+
+- **Linear-time text scanning.** Eleven regular expressions in the core
+  package backtracked polynomially (CodeQL js/polynomial-redos) on text a
+  gate reads from a diff, a spec or an agent-written file: the path-fragment
+  scan and segment trim in `tokenize.ts`, the token trim in
+  `path-suggestions.ts`, the trailing-slash trim in `budget.ts`, and in
+  `extract.ts` the item trim, the heading-key trims, the ATX heading, bold
+  heading and bold label patterns, and the new-clause prohibition pattern.
+  A crafted line of a few tens of thousands of characters stalled them for
+  seconds, or indefinitely for the heading patterns. Each of those eleven is
+  now a single linear pass (`linear-text.ts`), checked against the pattern it
+  replaced on generated input, so what each one matches is unchanged. Other
+  patterns that read user text were not changed in this pass.
+- **Lockfile advisories.** vitest moves to 4.1.12 with a vite floor of
+  7.3.7 and a fast-uri floor of 4.2.3, which clears the open advisories for
+  vite, @vitest/mocker and fast-uri in this repository's lockfile. fast-uri
+  reaches the published schema package through ajv, and an override does
+  not travel with a published package, so an installer's own resolution of
+  ajv's range decides which fast-uri they get. The pnpm overrides move from
+  `package.json` to `pnpm-workspace.yaml`, because a lockfile regenerated by
+  a pnpm that ignores the `package.json` key silently dropped all of them.
+
+### Changed
+
+- CI and release workflows default to a read-only token; jobs that need more
+  keep their own grants.
+- This repository's own `.guardrails.yaml` passes `require-frozen: false`
+  to the intent gate, as init does for a repository with no contract yet.
+  The repository never holds an intent contract, so without the flag every
+  push to main reported "no contract", as a standing code-scanning alert.
+- **`check --no-require-frozen` with no contract says nothing was checked.**
+  With no contract there is nothing to score drift against, and nothing was
+  scored, but the gate printed `Intent Guard gate: ok`. It now prints
+  `Intent Guard gate: skipped, no contract to check against`, and `report`
+  prints the reason on a `Skipped:` line after `Status: ok`. The JSON
+  result (`check --json`, and `gate` in `report --json`) gains a
+  `skipReason` field saying nothing was checked; no other result has it.
+  The JSON status is unchanged, still `"ok"`, and so is the exit code, 0,
+  so a consumer that accepts only `ok` and `blocked`, conductor 0.16.0
+  included, keeps working. A distinct status value for this case is
+  planned once the umbrella accepts one. With a contract present the output
+  is unchanged. `docs/cli-reference.md` said the flag "still scores drift"
+  with a missing contract; it now says what the flag does with and without
+  one.
+
+### Fixed
+
+- **A possessive name, and a dunder in an italic code span, name the file
+  again.** Both blocked in 1.9.0 and passed in every 1.10 release, and both
+  were missing from the 1.10.2 "Not restored" list: the 1.10.2 entry's claim
+  that it restored the 1.9.0 verdict on every measured way of naming a file
+  did not cover them. Each of these blocked in 1.9.0, passed in 1.10.1 and
+  1.10.3, and blocks again, so it can newly block you: `Do not change
+  PaymentProcessor's retry logic` (also with U+2019 as the apostrophe, and
+  as `` `PaymentProcessor`'s ``) against `src/PaymentProcessor.ts`, `Do not
+  change the router's middleware` against `src/router.ts`, `Do not change
+  +server's handler` against `src/routes/api/+server.ts`, `Do not change
+  '+layout's imports` against `src/routes/+layout.svelte` (and the same
+  with `-flag` and `__init__`), and `` Never touch _`__init__`_ `` against
+  `pkg/__init__.py`. A trailing `'s` or U+2019 `s` is now one more
+  candidate form of a word, so the word without it names a file only when
+  it is exactly that file's name or stem: `the router's` names `router.ts`,
+  never `routers.ts` or `Router.ts`, and `the sync's` still does not name
+  `SyncStatus.tsx`. Inside a code span the underscores are now read as
+  literal text, so only the underscores outside the backticks are emphasis.
+  The property test now adds a possessive after every wrapper and an italic
+  code span around every protected name. Added to the 1.10.2 "Not
+  restored" list, still a pass where 1.9.0 blocked: emphasis that is not
+  balanced around a code span, with an underscore on one side only
+  (`` _`__init__` `` or `` `__init__`_ `` against `pkg/__init__.py`), and a
+  word that contains a Unicode private-use character, which is not given
+  the code-span reading at all.
+- **The 1.10.3 entry said no earlier release blocked the Next.js bracket and
+  paren stems.** 1.9.0 blocked both (`Do not edit "[...slug]".` and `Do not
+  edit "(group)".`, soft_block at 71, measured against the published
+  1.9.0). The entry now says they were restored.
+
+## [1.10.3] - 2026-10-28
+
+A security release that closes file-name rule gaps found in the 2026-10-28
+audit.
+
+What can newly block you:
+
+- **A rule naming a file whose name starts or ends with a symbol**, such as
+  SvelteKit's `+layout`, `+server`, `+page.server` and `+error`,
+  `!important` or `init.el~`, written as its stem in quotes, parens or
+  backticks or before a full stop. These blocked in 1.9.0 and 1.10.1,
+  passed in 1.10.2, and block again (first entry under Fixed).
+- **Next.js-style bracket and paren stems**, restored: they blocked in
+  1.9.0, and 1.10.1 and 1.10.2 passed them: `Do not edit "[...slug]".`
+  against `app/[...slug].tsx` and `Do not edit "(group)".` against
+  `app/(group).tsx`. 1.10.1 and 1.10.2 reduced the quoted word to the stem
+  without its brackets. `Do not edit "[id]".`
+  now names `app/[id].tsx` too, but still proceeds, because drift never
+  matches the token "id" on its own.
+- **A symbol-led name inside very deep wrapping**, such as `+layout` in 21
+  quotes on each side or in 14 parens around backticks, which 1.10.1
+  blocked and a pre-release build of this fix passed (first entry under
+  Fixed).
+
+### Fixed
+
+- **The edge trim no longer eats a name's own leading or trailing symbol.**
+  1.10.2 trimmed every punctuation and symbol character from both ends of a
+  word in one step, so `"+layout".` reduced only to `layout` and named
+  nothing, while `src/routes/+layout.svelte` changed. Each of these blocked
+  in 1.9.0 and 1.10.1, passed in 1.10.2, and blocks again: `Do not edit
+  "+layout".`, `Do not edit "+layout"`, `Do not edit (+layout)`, `Do not
+  edit (+server)`, `Do not edit '+server'`, `Do not edit +layout.`,
+  `` Do not edit `+layout`. ``, `` Do not edit `+page.server`. ``,
+  `` Do not edit `+error`. `` and the same with `!important` and `%env`
+  stems. The trim now also gives the word with one character trimmed at the
+  start only or at the end only, and every reduction is applied again to
+  every form, so every partial trim is a candidate as well as the full one.
+  The search over a word's forms stops at 512 forms, which is what keeps one
+  long word fast, and deep wrapping reaches that cap before it reaches the
+  partial trim. A word that hits the cap is no longer read as naming
+  nothing: each form it reached is also tested directly for the name under
+  any number of edge characters, so `+layout` in 200 quotes still blocks.
+  That test runs once per reached form, not once per changed path, and is
+  skipped for any path whose name cannot match, so a long symbol word
+  against 2000 changed paths reads in well under a second. Still a pass, and
+  a block in 1.10.1: `+layout[^1]` or `+layout[1]` inside 60 quotes on each
+  side (25 still blocks), where the footnote or reference marker has to come
+  off a partial trim the search never reached.
+  The property test now also wraps 14 names that start or end with `+`, `!`,
+  `%`, `@`, `#`, `$` or `~`. Reading stays linear in the rule's length: the
+  adversarial timing cases all ran under 1.4 s, a test requires a rule four
+  times as long to read in under ten times the time, and a long symbol word
+  is read in a child process that fails the test at 15 s rather than letting
+  a lost cap hang the suite.
+- **`freeze --help` no longer says an agent cannot self-approve.**
+  `--approved-by` records the name it is given and verifies nothing, so an
+  agent that can run `freeze` can approve its own contract. The help now
+  says so, and points at keeping approval a human step and judging pull
+  requests with `check --trust-base`.
+- **The pull-request recipes install the gate outside the checkout.** The
+  README, `docs/cli-reference.md` and both GitHub Actions samples ran
+  `npx --yes` or `pnpm dlx` from inside the checkout, the route the action
+  closes: a `.npmrc` or `node_modules` the pull request carries could choose
+  the program that judges it. They now install an exact version with `npm
+  install -g --ignore-scripts` into a prefix under the runner temp, call it
+  by absolute path, and pass the base branch through `env`. The paired
+  sample installs vault-guard 1.12.1 (was 1.9.1) the same way and passes it
+  `--trust-base`, so a pull request cannot edit `.vault-guard.json` to
+  silence it. The README no longer calls the recipe "what it runs"; it says
+  what the action adds on top.
+- **Install guidance.** The README's opening line named only `--save-dev`
+  while the Quickstart used `-g`; it now gives both. `intent-guard --help`
+  and the README now say that a global install links only `intent-guard`,
+  so the per-command bins the agent hooks need (`intent-guard-check`) come
+  from installing `@vaultcompass/intent-guard-skill` globally too. The
+  Upgrading section again says to use `@vaultcompass/conductor` 0.2.3 or
+  later. `extract`, the no-contract gate message and the memory index now
+  say `intent-guard extract` and `intent-guard freeze`, which every install
+  has.
+
+### Security
+
+- **Every action in this repository's workflows is pinned by commit SHA.**
+  `release.yml` ran `softprops/action-gh-release@v2` inside the job holding
+  `id-token: write`, and `pnpm/action-setup@v6` in the job that packs the
+  tarballs; `ci.yml` and the rest of `release.yml` used `actions/checkout`
+  and `actions/setup-node` by tag. Each is now a full SHA with its version
+  in a comment, the same SHAs the sibling gates use where they use the same
+  release, and a test fails on any `uses:` pinned by tag, branch or short
+  SHA. The test parses each file as YAML, so no spelling of the key (extra
+  spaces after the dash, `uses :`, a quoted key, a flow mapping) gets past
+  it. `softprops/action-gh-release` moves from v2 to v3.0.3, the release
+  vault-guard runs. pnpm is pinned to 10.28.0 in both workflows.
+
+## [1.10.2] - 2026-10-28
+
+A patch release. It restores the 1.9.0 verdict on
+every way of naming a file that the 2026-10-27 audit and the review of its
+fix measured, except where a ruling keeps a pass (`~/Dockerfile`, and a
+stem in another case such as "billing" against `src/Billing.tsx`). Not
+restored, and still a pass where 1.9.0 blocked: a plural ("Dockerfiles"), a
+name split by a hyphen at a line break, a name that itself starts and ends
+with an underscore written bare ("_old_payment_" against
+`db/old_payment_.sql`, read as emphasis), and a Gherkin Then step written
+with should not or cannot (now a warning, see below). Corrected after
+release: this list missed a regression 1.10.2 itself introduced. A name that
+starts or ends with a symbol of its own, written as its stem in quotes, parens
+or before a full stop (`Do not edit "+layout".` against
+`src/routes/+layout.svelte`), blocked in 1.9.0 and 1.10.1 and passes in
+1.10.2; see 1.10.3.
+
+What can newly block you:
+
+- **Rules that name a file in typographic quotes, inside emphasis that
+  spans the whole rule, with a markdown escape, in an HTML code tag, as
+  `__name__`, or followed by non-ASCII punctuation**, which blocked in
+  1.9.0, passed in 1.10.0 and 1.10.1, and block again (first entry under
+  Fixed).
+- **A rule that writes a file's whole basename in another case**, such as
+  "Never touch the dockerfile" against `Dockerfile` or "Do not edit
+  codeowners" against `.github/CODEOWNERS`, which blocked in 1.9.0 and
+  passed in 1.10.x (second entry under Fixed).
+- **`__init__.py` in a rule against a changed `init.py`**, which blocked in
+  1.9.0 and passed in 1.10.1 (first entry under Fixed).
+- **Emphasis inside a word**, `**Docker**file` or `Docker*file*`, which
+  blocked in 1.9.0 and passed in 1.10.x (first entry under Fixed).
+
+### Fixed
+
+- **The closed file-name rule reads a name however it is wrapped.** 1.10.1
+  trimmed a closed list of ASCII wrappers from each word, so the way a word
+  processor, a chat client or an emphasis-heavy AGENTS.md writes a rule
+  fell outside it. Each of these blocked in 1.9.0 and passed in 1.10.1, end
+  to end through `extract`, `freeze` and `check`, and blocks again:
+  `**Never touch the Dockerfile.**`, `*Do not edit CHANGELOG.md.*`,
+  `Do not edit "Makefile".` and `Do not edit "CODEOWNERS".` written with
+  curly quotes (U+201C and U+201D, what macOS, Word, Google Docs and Notion
+  type), `Do not modify payment\_methods.` (1.10.1 read the markdown
+  escape as a Windows path, `payment/_methods`), `Do not edit
+  <code>Makefile</code>.` and `Do not modify __payment_methods__.`; and
+  through `scoreDrift`, the same with single curly quotes, guillemets, CJK
+  corner brackets, low-9 quotes, `$`, `@` or `#` in front, an ideographic
+  full stop, an ellipsis, a fullwidth exclamation mark, an Arabic question
+  mark, a danda or a zero-width space after, `` `Dockerfile`* ``,
+  `\_\_init\_\_.py`, `id\_rsa` and a curly-quoted `secrets.json`. The rule
+  no longer grows a list of wrappers. The whole rule is read as written,
+  with markdown backslash escapes undone before any backslash is read as a
+  slash (a backslash before a letter is still a Windows path), with HTML
+  tags removed, and with emphasis that spans several words removed. Each
+  word is then reduced in every way, and every form is compared: among
+  the reductions, every Unicode punctuation, symbol and format character is
+  trimmed from both ends, except `_`, `/`, `\`, a leading `.` or `~`, and
+  the star of a `*.ext` glob, so `'*.pem'.`, `(*.pem).`, a backticked or
+  curly-quoted `*.pem` and `*.sql;` still name `certs/server.pem` and
+  `db/schema.sql`. Stars inside a word (`**Docker**file`) are removed too.
+  `__x__` is both a Python dunder and markdown bold, and nothing in the text
+  says which, so both readings count: `__Makefile__` names `Makefile`, and
+  `__init__.py` names `init.py` again, as it did in 1.9.0 (1.10.1 kept a
+  dunder whole, which is what let `__payment_methods__` pass). The rule is
+  otherwise as closed as before: exact basename, basename without its final
+  extension, or a `*.ext` word, case-sensitive, and `~/Dockerfile` still
+  names nothing. A property test now wraps ten protected names and four
+  `*.ext` globs in every pair of 25 wrappers, escaped and not, and requires
+  each to still name its file, so a new wrapper is a test row rather than
+  another special case. Removing emphasis that spans words is linear in
+  the rule's length, and at most 16 layers of nested emphasis or HTML are
+  removed.
+- **A file's whole basename in a rule is never demoted to file name only.**
+  Under the closed rule is a safety net: when a changed file's whole
+  basename, extension included, appears in the rule as a name of its own,
+  ignoring case, format characters and markdown escapes, the match keeps
+  its full strength. It never matches a basename without its extension
+  ("Do not touch billing" against `src/Billing.tsx` stays a pass, as
+  ruled), a name inside a longer name, or a name behind a path separator.
+  It only stops the file-name-only demotion, which runs on a match the
+  tokens already made, so it never blocks a change 1.9.0 passed.
+- **`import-spec` warns when it drops a Then, And or But step written with
+  should not, shouldn't, cannot, can't or avoid.** 1.9.0 imported "Then the
+  system should not email the file" and "And the exporter cannot write to
+  the audit log" as prohibitions; 1.10.1 drops them, as its entry says, but
+  silently. They stay dropped, since these words mostly state an expected
+  outcome, and each now gets a warning naming the file and the step, like a
+  dropped Given or When step. No and without are still dropped silently.
+
+### Known limits
+
+- **A usage error still exits 1, the code that otherwise means blocked**
+  (the 2026-10-27 audit's N2). `docs/cli-reference.md` documents exit 1 for
+  a usage error, and conductor reads intent-guard's 1 as blocked and 2 as
+  could not run, so moving usage errors to 2 is a change to a documented
+  exit-code contract and is left for a minor release with that umbrella in
+  step. The usage text on stderr tells a usage error from a block.
+
+## [1.10.1] - 2026-10-18
+
+A patch release.
+
+What can newly block you:
+
+- **Rules that name a file in markdown, by a relative or Windows path, by a
+  link, or with a footnote marker**, which blocked in 1.9.0, passed in
+  1.10.0, and block again (first entry under Fixed).
+- **An explicit prohibition written as a Gherkin Then, And or But step**,
+  which blocked in 1.9.0, passed in 1.10.0, and blocks again (second entry
+  under Fixed). This includes an expected outcome that happens to use one of
+  the kept markers: "Then the customer is never charged twice" imports as
+  the out_of_scope item "never charged twice" and blocks
+  `src/charge/retry.ts`, as it did in 1.9.0. Reword such an outcome (for
+  example "Then the customer is charged once") or delete the item from the
+  draft before `freeze`.
+
+### Fixed
+
+- **A rule that names a file in markdown, by a relative path or by a link
+  names the file again.** 1.10.0 compared the rule's words to the changed
+  file's basename after trimming leading quotes and brackets, trailing
+  punctuation and one full stop, in that order, and never removed emphasis.
+  Each of these blocked in 1.9.0, passed in 1.10.0, and blocks again:
+  ``Never touch `Dockerfile`.`` (the backtick sat behind the full stop),
+  `Do not edit "Makefile".`, `Never touch **Dockerfile**`,
+  ``Never touch **`Dockerfile`**``, `Never modify **payment**_methods`,
+  `Never touch ./Dockerfile`, `Never touch ../Dockerfile`,
+  ``Do not edit `./CHANGELOG.md`.``, `Never touch .\Dockerfile`,
+  `Never touch src\Dockerfile`, `Never touch [Dockerfile](Dockerfile)`,
+  `Do not edit the [changelog](CHANGELOG.md).`,
+  `Never edit [CHANGELOG.md][1]`, `Never edit Dockerfile[^1]`,
+  `Never edit Dockerfile[1].`, `Never touch {Dockerfile}`,
+  `Never commit *.pem*`, and a slash path ending a sentence,
+  `Never touch src/Dockerfile.` and `Never edit config/.env.local.`. End to
+  end: `extract --text "Add CSV export to the reports page. Do not edit
+  **CHANGELOG.md**."`, `freeze`, then a staged edit of `CHANGELOG.md` exits
+  1 under `check --staged` (exit 0 in 1.10.0). Each word of the rule is now
+  reduced, until it stops changing: backslashes become slashes; leading
+  quotes, backticks, brackets and braces, leading `./` and `../` prefixes
+  or a lone `/`, a trailing footnote or reference marker (`[^1]`, `[1]`),
+  and trailing punctuation are trimmed; and one layer of paired emphasis is
+  removed per step. Every form it passes through is compared. A markdown
+  link gives the forms of both its text and its target, and a `*.ext` glob
+  wrapped in emphasis stars gives the bare glob. A slash path written in a
+  rule reads backslashes as slashes, and its segments no longer keep a
+  trailing `.`, `,`, `;`, `:`, `!` or `?`. The rule stays closed: exact
+  basename, basename without its final extension, or a `*.ext` word,
+  case-sensitive, nothing substring. An underscore inside an identifier is
+  never emphasis (`payment_method_ids` stays whole), and a dunder name is
+  never emphasis-stripped, so `__init__.py` names `pkg/__init__.py` but not
+  `pkg/init.py` (1.9.0 matched the latter through its `init` token). A
+  home-directory path (`~/Dockerfile`) names nothing in the repository and
+  stays a pass, although 1.9.0 blocked it through its token.
+- **`import-spec` keeps an explicit prohibition written as a Gherkin
+  step.** 1.10.0 dropped every line of a Scenario, Feature, Background,
+  Examples or Rule block and every Given, When, Then, And and But step, so
+  "Then the system SHALL NOT email the file" and "And the exporter must
+  never write to the audit log" inside a scenario were lost; 1.9.0 imported
+  both as out_of_scope and `check --paths src/email/send.ts` exited 1, and
+  1.10.0 exited 0. Now a Then, And or But step, or a non-step line of a
+  scenario body, that carries SHALL NOT, MUST NOT, never, do not or don't
+  (straight or curly apostrophe, any spacing) is kept. Its step keyword is
+  removed and it is split at semicolons: every clause that carries a marker
+  becomes its own item, cut at its own first marker, and a clause with no
+  marker is dropped ("Then the exporter must never write to the audit log;
+  it must never call the ledger service" gives "never write to the audit
+  log" and "never call the ledger service"; "never retries; the scheduler
+  reruns the nightly job" gives "never retries"). Each item ends at its
+  first full stop ("SHALL NOT email the file. The owner receives a link"
+  gives "SHALL NOT email the file"), and is imported as an out_of_scope item
+  through the same path a bullet under an Out of scope heading takes, so its
+  routing never depends on extraction re-reading the marker. The words before the marker are removed because extraction read
+  them as an imperative, and an in_scope item made of them cancelled real
+  rules. A comma does not end the item: "never touches the archive bucket,
+  and the exporter emails the owner" is kept whole. Every other Gherkin
+  line is dropped, including an outcome written with no, cannot, can't,
+  should not, will not, won't, avoid or without ("Then no file is
+  downloaded"); write a rule you want enforced with one of the kept
+  markers, or under an Out of scope heading.
+- **A dropped Given or When step that carries a kept marker is now a
+  warning.** Given and When steps set up a scenario and are never imported
+  ("Given a user who has never exported"), where 1.9.0 imported a marked one
+  as a prohibition. `import-spec` now prints a warning naming the file and
+  the step, and saying it was not imported as a rule, so that block-to-pass
+  is visible.
+- **A prohibition with a comma list on one line no longer swallows the
+  prohibition on the next.** The comma-list expansion in extraction let its
+  capture run across a newline, so in "never touch the archive bucket, the
+  ledger or the mailer" followed by a line "do not touch the telemetry
+  bucket", the second rule became part of the first item and its own item
+  was deduped away. Every out_of_scope capture now stops at the end of its
+  line. The expansion is unchanged since 1.10.0, so the same capture
+  crossed lines in multi-line asks and imported specs there as well.
+- **The 1.10.0 entry overclaimed what the ask does.** It said the ask's
+  sentences with no prohibition marker "are not agreed scope" by contrast
+  with ones that are, implying those sentences are subtracted as agreed
+  scope. They are not: an ask token is subtracted only when no out_of_scope
+  item or constraint uses it, and every token a rule is scored on is one
+  that rule uses, so the ask subtracts nothing from any rule (proof in
+  docs/INVARIANTS.md). Only `in_scope` narrows a rule. Behaviour is
+  unchanged; docs/cli-reference.md now says so.
+
+### Changed
+
+- **This repository's own CI now runs the gate versions it pins.** On a
+  push run conductor prefers the gates in `node_modules/.bin` over the
+  action's installs, and the devDependencies still pinned conductor 0.4.0,
+  dep-guard 0.6.0, vault-guard 1.7.0 and intent-guard 1.2.1, so CI ran those
+  while `ci.yml` named 0.15.0, 1.12.0 and 1.10.0. The devDependencies are
+  now conductor 0.11.0, dep-guard 0.15.0, vault-guard 1.12.0 and
+  intent-guard 1.10.0, and a test fails when the intent-guard devDependency
+  and the `intent-guard-version` input in `ci.yml` disagree. No published
+  package changes because of this.
+
+## [1.10.0] - 2026-10-17
+
+This is a minor release (1.10.0) under docs/release/stability-policy.md:
+extraction reads whole paragraphs, import-spec reads labelled sections only,
+and a file name alone is no longer drift, so what blocks changes (the
+before-and-after counts are in the entry below); the contract schema does
+not change. The version is bumped in this tree.
+
+What can newly block you, and what stops blocking:
+
+- **Stops blocking: an out_of_scope item whose only evidence is a keyword
+  inside a changed file's name.** "Do not change sync" against
+  `src/components/SyncStatus.tsx` used to soft-block; it is now a possible
+  finding marked "(file name only, not counted)". The demotion fires only
+  when the file name is the sole evidence. Any other evidence restores the
+  full 1.9.0 strength, name tokens included: a directory segment
+  (`src/middleware/auth.ts` against "Never touch the auth middleware"), a
+  path category (`package.json`), a slash path the item writes out, a word
+  of the item that names the file under the closed file-name rule below, or
+  a `--signals` match. The pre-commit hook and the GitHub Action pass no
+  signals, so there a path is the only evidence.
+- **Unchanged: constraints.** A constraint keeps its 1.9.0 strength, with no
+  file-name demotion: "Never modify billing" against `src/billing.ts` and
+  "Never edit the lockfile" against `pnpm-lock.yaml` block as before.
+- **Unchanged: a rule word that names the changed file.** Under the closed
+  file-name rule, a word of the rule, plain or backticked, that equals a
+  changed file's basename (`.env.local`, `CODEOWNERS`, `Dockerfile`,
+  `Makefile`, `LICENSE`, `id_rsa`), or the basename without its final
+  extension (`CHANGELOG` for `CHANGELOG.md`, `.env` for `.env.local`), or a
+  `*.ext` word whose extension ends the basename (`*.pem`), is a path match
+  and blocks as in 1.9.0.
+- **Can newly block: a rule with a leading negation.** "Don't modify
+  billing" used to dilute coverage with `don`; it is now matched on `modify
+  billing`, so a billing path that was a possible finding can block.
+- **Can newly block: a prohibition inside the ask.** The ask's sentences
+  that hold a prohibition marker anywhere ("Keep the change small and never
+  touch billing", "It must not change billing", "Then, do not modify
+  billing") are not agreed scope, and no ask token that an out_of_scope item
+  or a constraint uses is subtracted. Through 1.9.0 the ask's first sentence
+  was subtracted whole. A side effect: a bug description that extraction
+  reads as a prohibition ("Fix the tab never updated by sync" yields "never
+  updated by sync") is no longer cancelled by the ask and now blocks a
+  matching path; delete such an item from the draft before `freeze`.
+- **Changes what a re-imported spec carries** (see Changed): usually fewer
+  items. Review the list `import-spec` prints before `freeze`.
+
+### Added
+
+- **Path budget suggestions.** `extract` and `import-spec` print the paths
+  an ask names as suggested `budget.allowed_paths` globs, on stderr and in a
+  new `suggested_allowed_paths` JSON field. A slash path ending in a slash,
+  a known extension or a top-level directory, a file with a known
+  extension, and the exact name of a top-level directory qualify; URLs and
+  globs the budget matcher could never match do not. A suggestion is never
+  written into the draft.
+- **`--verbose` on `extract` and `import-spec`** prints each near-duplicate
+  rule a kept rule replaced; the JSON carries the same list as `replaced`.
+- **`import-spec` JSON gains `sections`** (each labelled section read, as
+  `<file>: <heading>`) **and `warnings`**.
+
+### Changed
+
+- **Rules are extracted from whole paragraphs and list items**, not from
+  physical lines, in `AGENTS.md`, `CLAUDE.md`, `GEMINI.md` and cursor rules.
+  A hard line break inside a paragraph is a space; a blank line, a heading or
+  a list marker ends the unit. A rule is never a fragment of a sentence, and
+  a wrapped line holding "never" is no longer a critical rule on its own. A
+  unit over the schema's 300-character rule limit is judged one whole
+  sentence at a time, and an abbreviation such as "e.g." ends no sentence. A
+  line ending in a colon that introduces a list is not a rule. YAML front
+  matter is skipped.
+- **`original_ask` keeps the whole ask** instead of its first sentence, up
+  to the schema's 500 characters; a longer ask keeps its whole sentences and
+  ends with ` ...`. `import-spec` keeps its one-line header as the ask.
+- **Near-duplicate rules merge into the longer one**: identical once case,
+  whitespace, punctuation and the leading negation are folded, or one a
+  word-bounded part of the other with the same drift tokens. Constraints
+  merge only with the same polarity and keep the higher priority. A superset
+  with words of its own is kept beside the narrower rule, because folding it
+  in lowers drift coverage.
+- **`import-spec` reads only labelled sections** (Scope, In scope, Out of
+  scope, Non-goals, Requirements, Constraints, Acceptance criteria, Success
+  criteria and their common spellings) and drops Gherkin scenarios, steps
+  and table rows inside them. A spec with no labelled section yields an
+  empty draft and a warning naming the headings it looked for, never a
+  contract built from the whole file. Specs whose scope sits under other
+  headings (Goals, Design, Tasks) now import less; add a labelled heading.
+- **Drift matchers are built from what a rule prohibits**: leading No, Do
+  not, Don't, Never, Must not, Should not, SHALL NOT and their variants are
+  stripped before tokens are taken. Only paired emphasis markers are
+  removed, never an underscore inside an identifier (`payment_methods`,
+  `id_rsa`). The rule text is kept as written.
+- **Drift prefers path matches to file-name keywords, for out_of_scope
+  only** (see above). Documented in docs/cli-reference.md, Unified
+  intent-guard.
+- **What this did on three public repositories** (RickZee/ai-team at
+  0eba4d6, obra/superpowers at bb92a77, github/spec-kit at c6a4c18; counts
+  only, 1.9.0 then this release):
+  - Rules from `CLAUDE.md`, `AGENTS.md` and `GEMINI.md`: 5 then 5, 12 then
+    15, 2 then 2; sentence fragments 2 then 0 (all in spec-kit).
+  - Imported specs (12, 22 and 1): out_of_scope items 144 then 114, 228
+    then 88, 5 then 0; in_scope items 126 then 68, 219 then 72, 12 then 12;
+    Gherkin items 14 then 0 in superpowers; six of 35 specs had no labelled
+    section and now import as an empty draft with a warning.
+  - Every tracked file checked alone, with paths only, against each
+    imported contract. Out_of_scope pairs that block: 645 then 190
+    (ai-team), 252 then 39 (superpowers), 0 then 0 (spec-kit); of the pairs
+    that would block without the file-name demotion, 498 and 46 are
+    demoted. The same out_of_scope items scored as user-stated constraints,
+    where no demotion applies: 554 then 426 and 143 then 24 pairs block.
+    Both drops include the change in which items are imported, not only
+    the drift rules. The repositories' own prose rules, scored as
+    user-stated constraints, blocked 0 pairs before and after.
+  - These are noise probes over unrelated files, not a measure of correct
+    blocking.
+
+### Known limits
+
+- **A threat-model heading such as "In scope attackers" reads as an In
+  scope section.** Rename the heading or delete the imported items.
+- **Path suggestions are noisy on task-heavy specs**: one measured spec
+  yields 118 globs because its tasks file lists every file under a
+  Requirements heading. They are printed only.
+- **A descriptive "never" is still read as a prohibition** ("Fix the tab
+  never updated by sync"), and with the ask no longer cancelling it, it can
+  block an aligned change. Delete it from the draft.
+
+### Security
+
+- The release workflow now installs, builds, tests and packs in a job that
+  has no npm publish token, then publishes the packed tarballs from a
+  separate job that holds the token and does not install this repository's
+  dependencies. The scope is the token only: the tarballs are still built
+  where dependency install scripts run, so the split keeps those scripts
+  away from the token and does not by itself guarantee the integrity of
+  what was built.
+
+## [1.9.0] - 2026-10-14
+
+This is a minor release (1.9.0) under docs/release/stability-policy.md: the
+import output, the extraction rules and what a protected glob matches all
+change. The version is bumped in this tree.
+
+What can newly block you, and how to clear it:
+
+- **A protected `X/**` now covers a submodule pointer at `X` itself.** git
+  lists a moved gitlink as the bare path `vendor/pay`, which `vendor/pay/**`
+  never matched, so a pointer move into a protected submodule passed `check
+  --staged`, `check --base` and the Stop hook. It now hard-blocks like any
+  protected path. `vendor/pay/**` still never matches `vendor/payments` or
+  `vendor/pay.txt`. Clear it like any protected-path finding. The same
+  matcher serves `allowed_paths`, where `X/**` now also allows the bare `X`.
+- **A re-imported spec can carry more, and different, `out_of_scope` items**
+  (see Changed), and those can block work the old draft let through. Review
+  the list `import-spec` prints and delete what is not a rule before `freeze`.
+
+### Changed
+
+- **`import-spec` and `extract` sort text by section.** Bullets and sentences
+  under a Non-goals, Out of scope, Not in scope, Won't, Will not, Excluded,
+  Deferred work or Future work heading go to `out_of_scope` and never to
+  `in_scope`. A child heading with no kind of its own is neutral, and a bold
+  or colon pseudo-heading covers only the list under it. In a Problem,
+  Background, Context, Current state, Current failures or Motivation section
+  only explicit prohibitions survive (Do not, MUST NOT, SHALL NOT, a modal
+  with never, a leading Never, "No X SHALL"); a bare "no X" or "never X"
+  there is dropped. Introduction is an ordinary section. User story lines
+  yield no prohibitions. Tables are skipped. "X is out of scope" routes X.
+  The positive-modal exemption is judged per clause and covers only "with no
+  <resource>" ("CI SHALL run, with no cloud credentials"); every other no or
+  never beside a modal stays a prohibition, so a few positive requirements
+  still extract as noisy prohibitions. `out_of_scope` is ranked (routed
+  non-goals, then explicit prohibitions, then the rest) and capped at 12, the
+  contract schema's own limit, instead of 8. See docs/cli-reference.md, How
+  imported text is sorted.
+- **What this did on three public repositories** (obra/superpowers,
+  RickZee/ai-team, hrirkslab/context-server-rs; the 2026-10-12 audit's runs
+  T1 to T4): the importer's polarity errors are gone (non-goals are no longer
+  imported as `in_scope`, problem statements and table rows no longer become
+  prohibitions, and "no cloud terraform validate" is no longer extracted from
+  a positive requirement), and real rules the 1.8.1 importer dropped are now
+  present. Wrongly blocked real commits went from 3 of 20 (1.8.1) to 2 of
+  20. Planted or out-of-scope violations blocked stayed at 2 of 12, but both
+  1.8.1 blocks were for reasons unrelated to the violation; now one is for
+  the right reason (a planted rate-limiting change, routed from "RATE
+  LIMITING IS OUT OF SCOPE") and one is a declared non-goal matched by a path
+  keyword. Both remaining false positives are explicit or routed rules
+  matched to unrelated commits by file-name keywords. Ranking explicit
+  prohibitions first instead was measured at 5 of 20 wrongly blocked and 0 of
+  12 caught. Treat an imported contract as a draft to edit, not a gate.
+- **`import-spec` lists every extracted item** on stderr under the notice
+  "Review each item; polarity is inferred from headings and modals and may be
+  wrong.", and in a new `review` field of its JSON. It no longer feeds its own
+  "Do not treat the imported contract as approved" sentence into extraction,
+  where it became an `out_of_scope` item.
+- **`check` and `report` warn when `--base` is given without `--trust-base`**
+  and the change edits the contract, `config.yaml` or the contracts archive.
+  The warning names the file and the flag; status and exit code are unchanged.
+- **Both GitHub Actions samples now pass `--trust-base "origin/$BASE_REF"`**
+  and pin exact versions (intent-guard 1.9.0, vault-guard 1.9.1) instead of
+  `@latest`. A copy made from the old samples reads the contract from the
+  branch it judges; add the flag.
+- **The SKILL.md files document `npx --no-install @vaultcompass/intent-guard
+  <command>`** instead of a `pnpm --filter` form that only worked inside this
+  repository and exited 0 having run nothing anywhere else. npx can run an
+  intent-guard already on PATH or in a global install instead of the
+  project's copy, so each skill says to check `--version` first.
+
+### Known limits
+
+- **The `out_of_scope` cap of 12 drops real rules on long specs.** It is the
+  contract schema's `maxItems`, and every released gate refuses a contract
+  with more, so it is not raised in this release. With non-goals ranked
+  first, a long Kiro spec can lose explicit SHALL NOT rules past the twelfth
+  item, including security-relevant ones (measured on RickZee/ai-team at
+  commit 61dd578: "SHALL NOT execute code: permission_denied" in
+  seven-layer-harness and "SHALL NOT modify vendored source" in
+  harness-alignment). Read the list `import-spec` prints and move the rules
+  you need into the contract by hand. Open item: raise the cap behind a new
+  schema version that older gates can recognise and refuse with a clear
+  message.
+
+### Fixed
+
+- **`maxAgeDays: null` now disables the age filter on brief corrections**, as
+  documented. It was treated like an omitted value, so entries older than the
+  90 day default were still dropped. `briefCorrections` also takes an optional
+  `now` so the age cutoff can be fixed in tests.
+
+## [1.8.1] - 2026-10-03
+
+What can newly block you, and how to clear it:
+
+- **The Stop hook blocks every stop on an unstaged or untracked path it
+  cannot put on the command line**: a comma or a backslash in the name, an
+  untracked directory that holds its own git repository, or more paths than
+  fit. Stage the file with `git add` (staged files reach the gate through
+  `--staged`), rename it, or add generated output to `.gitignore`.
+- **A moved submodule pointer is now listed** by `check --base`, `check
+  --staged` and the Stop hook even under `ignore = all`, so it can hit a
+  protected path or `max_files`. Clear it like any other budget finding.
+- **A change that a local replace ref used to hide is now judged**, by the
+  hook and by the CLI.
+- **`freeze` and `import-spec` refuse a wildcard budget glob ending in `/`**
+  (`secrets/**/`). Drop the trailing slash.
+- **A trust-base run exits 2** when the base ref lists a control file or an
+  archived contract that git cannot read, or its tree cannot be listed. Fix
+  or fetch the base ref.
+- **The action refuses a `json-output` path that reaches `.github/`** under
+  another spelling or through a symlink. Write the JSON somewhere else.
+- **On a pull request the action refuses a `version` input older than the
+  version its own tag ships.** A workflow that moves to the v1.8.1 tag while
+  keeping `version: 1.8.0` fails in validation with a message saying to
+  remove the `version` input. Push runs, and workflows still on the v1.8.0
+  tag, are unaffected.
+- **A `--base` or `--trust-base` value beginning with a single dash is
+  refused with exit 2.** It used to be handed to git.
+- **Use the gate at 1.8.1 or newer with the hooks.** The 1.8.1 hook scripts
+  must be used with `intent-guard-check` 1.8.1 or newer on `PATH`.
+
+All consumer-visible changes, stated plainly:
+
+- The Stop hook now sends committed work to the gate through `--base` and
+  staged work through `--staged`; only unstaged edits and untracked files go
+  on the command line as `--paths`. An unstaged or untracked path that cannot
+  be passed there (a comma or a backslash in its name, an untracked directory
+  holding its own git repository, or more paths than fit) blocks every stop,
+  like a finding, and whatever does reach the gate is still judged. When the
+  session began before the repository's first commit, every changed path goes
+  through `--paths`; there such a path blocks once and is then reported as not
+  judged, and a new session after the first commit restores full judging. If
+  no path at all can be passed on that route (the whole list is too long, or
+  every path is unpassable), the gate is handed nothing: the stop blocks once
+  and the loud pass then says that nothing in the change was judged.
+- The 1.8.1 hook scripts must be used with `intent-guard-check` 1.8.1 or
+  newer on `PATH`; confirm with `intent-guard-check --version`. The hook does
+  not check the gate's version. It leaves committed and staged changes to the
+  gate's own listing, and an older gate lists fewer kinds of change, so with
+  an older gate the hook's result is not valid.
+- Replace refs (`refs/replace/*`) are disabled for every git call the Stop
+  hook makes and, new in this release, for every git call the CLI makes: the
+  `--staged` and `--base` listings and the trusted base reads. A local replace
+  ref can no longer make a listing come back empty. Both set
+  `GIT_NO_REPLACE_OBJECTS=1` and pass `core.useReplaceRefs=false` through
+  `GIT_CONFIG_COUNT`, which git reads from 2.31; on an older git only the
+  first applies, and repository config can override it, so git 2.31 or newer
+  is required for that protection.
+- `check --base` judges a branch that contains a file named exactly like the
+  range it diffs (`main...HEAD`, say). It used to exit 2 there.
+- The shipped GitHub Actions samples run `check --base` against the fetched
+  base branch instead of building a `--paths` list in shell.
+- A session baseline record that exists is never rewritten on a continuation
+  (`resume`, `compact`, or no `source`), whether it is valid or not, and a
+  changed contract id no longer resets it. Start a new session to record a
+  fresh one. With an invalid record, or none and no upstream, the Stop hook
+  still judges staged, unstaged and untracked changes, and a finding there
+  blocks every time; only when that passes does it report that committed work
+  could not be judged in full.
+- `check --base` and `check --staged` list a moved submodule pointer even when
+  `ignore = all` is set for it, and so does the Stop hook.
+- A `--base` or `--trust-base` value that starts with a single dash (`-S`,
+  say) is refused with exit 2, could-not-run, because git would read it as an
+  option. A value that starts with `--` is read as a missing value: a usage
+  error, exit 1.
+- `freeze` and `import-spec` refuse a wildcard budget glob that ends in `/`,
+  such as `secrets/**/`, which matches no file; `check` and `report` warn on
+  one in a frozen contract.
+
+### Security
+
+- A trust-base run reads the base ref's control files correctly when the pull
+  request adds a file named like `REF:./PATH`, and a control file the base
+  ref lists but git cannot read, or a base tree git cannot list, stops the
+  run with exit 2 instead of being read as empty or absent. The same holds
+  for the archived contract named by `--previous-contract` under
+  `--trust-base`: listed at the base ref but unreadable is now could-not-run,
+  exit 2, where it used to be read as no archived contract.
+- The action refuses a `json-output` path that reaches `.github/` under
+  another spelling or through a symlink in the checkout.
+
+## [1.8.0] - 2026-09-30
+
+Consumer-visible changes in this release, stated plainly:
+
+- If you wire the Stop lifecycle hook, wire the SessionStart hook too. Without
+  a session-start baseline (and no upstream branch) the Stop hook now fails
+  closed and blocks the stop; `INTENT_GUARD_NO_BASELINE_OK=1` is the operator
+  escape.
+- The Stop hook no longer loops on could-not-run conditions: it blocks once,
+  then lets the stop through with a loud message when the host reports
+  `stop_hook_active`. A finding (gate exit 1) always blocks.
+- Explicit `--paths` entries with a `..` segment, a stray `.` segment, an empty
+  segment, a leading `/`, or a backslash are refused with exit 2.
+- The hook runs `packages/skill/dist` only when the operator sets
+  `INTENT_GUARD_DEV_DIST=1`; otherwise it uses the installed binary.
+- `scripts/publish-beta.mjs` and the `publish:beta` scripts are removed.
+
+### Security
+
+- **Several ways a change escaped the gate are narrowed.** The local lifecycle
+  hook is a tripwire that runs on the machine the agent controls; CI running
+  `check --base` (with `--trust-base`) is the enforcement boundary.
+  - `check --staged` and `check --base` (and `report`) now read git's changed
+    paths NUL-separated (`-z`). Git C-quotes a name containing a double quote,
+    backslash, tab or newline even with `core.quotePath=false`, so a new file
+    such as `secrets/a"b.txt` reached the budget as a quoted string that
+    matched no `secrets/**` glob and passed.
+  - A newline in a file name no longer defeats `**`: the glob regexp gains the
+    `s` flag, so `secrets/a` plus a newline plus `b.txt` matches `secrets/**`.
+  - `check --staged` no longer passes when git's listing fails. A staged name
+    list over 1 MB threw ENOBUFS, which was swallowed into an empty list; the
+    buffer is now 256 MB, and only "not a git repository" yields an empty list.
+    Any other failure exits 2, as `--base` already did.
+  - The Stop lifecycle hook (`integrations/hooks/conductor-stop-check.sh`) now
+    judges untracked new files and work the agent committed during the
+    session, not only the working-tree diff. `conductor-session-start.sh`
+    records `HEAD` under the git directory and the Stop check diffs against
+    it. `startup` and `clear` sessions always take a fresh baseline; `resume`
+    and `compact` keep the existing one. A recorded baseline must be an
+    ancestor commit of `HEAD` (or the empty tree) or the stop is blocked. A git
+    failure blocks the stop with a reason on stderr instead of producing an
+    empty list, which passes. With no session-start record and no upstream
+    branch it fails closed; `INTENT_GUARD_NO_BASELINE_OK=1` is the operator
+    escape. A changed path containing a comma is refused, since `--paths`
+    splits on commas, and every path is passed as `./<path>` so a name that
+    starts with `-` is not read as a flag.
+  - The Stop hook no longer loops on failures the agent cannot fix. A finding
+    (gate exit 1) always blocks. A could-not-run condition (no binary, no
+    baseline, git failure, comma or backslash path, gate exit 2 or 127) blocks
+    once, then, when the host reports `stop_hook_active`, lets the stop through
+    with a loud message that nothing was judged and that CI `--base` is the
+    boundary.
+  - The hook runs `packages/skill/dist` only when the operator sets
+    `INTENT_GUARD_DEV_DIST=1`; otherwise it uses the installed binary, because a
+    gitignored `dist/` is a file the agent can plant and never shows in a diff.
+  - Explicit `--paths` entries with a `..` segment, a `.` segment anywhere
+    other than one leading `./`, an empty segment, a leading `/`, or a
+    backslash are refused with exit 2 (`check`, `report`) instead of slipping
+    past a protected glob as `src/../secrets/k`. intent-guard's own git reads
+    (`--staged`, `--base`) are not subject to this. Callers that forward paths
+    through `--paths` must read git with `-z` and never forward git's C-quoted
+    form.
+
+### Removed
+
+- **`scripts/publish-beta.mjs` and the `publish:beta` and
+  `publish:beta:dry-run` scripts.** It published `--tag latest` by hand with
+  no test gate or provenance. Releases go through the CI trusted-publisher
+  pipeline only.
+
+### Fixed
+
+- The `action.yml` input text and error message for the empty path set said the
+  gate "fails closed" on it. It passes on an empty set, which is exactly why a
+  push run with neither `base` nor `paths` is refused; the wording now says so.
+
+- **`validateBudgetGlob` rejected `./` but accepted `.//` and `.///`, even
+  though all three normalize to a path that matches nothing.** (#112) The
+  empty-segment check stripped trailing slashes before running, so `.//`
+  reduced to `.` and passed the leading-dot rule, while `normalizePath` in
+  `budget.ts` still turned the original value into an empty match target.
+  `validateBudgetGlob` in `packages/core/src/budget-paths.ts` now simulates
+  the same two-step normalization the matcher applies (strip one leading
+  `./`, then strip every trailing slash) and rejects the value whenever
+  nothing survives, regardless of how many trailing slashes it had. `src//`
+  still normalizes to the working prefix `src` and is accepted; `src//x`
+  still has an internal empty segment and is rejected.
+
+## [1.7.0] - 2026-09-27
+
+### Changed
+
+- **A change budget's `protected_paths` and `allowed_paths` are now checked
+  the same way everywhere a budget block can enter or leave a contract, not
+  only at `intent-guard extract --protected-path`: refused at `import-spec`
+  and `freeze`, warned about at `check` and `report`.** (#103) The rule that a
+  glob has to be relative, whitespace-free, and free of a `..` or stray `.`
+  segment previously lived only in `extract-cli.ts`; the JSON schema required
+  only `minLength: 1`. A spec document imported with `intent-guard
+  import-spec`, or a draft hand-edited before `intent-guard freeze`, could
+  still carry `/etc/**`, `../x`, or a surrounding-whitespace glob into a
+  frozen contract, where it protected nothing or the wrong thing.
+
+  The rules now live once, in `packages/core/src/budget-paths.ts`, split into
+  two tiers. Contract-level (`validateBudgetGlob`: non-empty, no leading
+  slash, no backslash, no surrounding whitespace, no `..` segment, no stray
+  `.` segment, not just `./` alone, no internal empty segment such as
+  `src//x` -- a trailing one, `src//`, is accepted, since the matcher strips
+  it the same as a single trailing slash) applies at
+  `import-spec` (naming the file, the entry, and the reason, and writing
+  nothing), at `freeze` (the last gate before a hand-edited draft is
+  trusted), and at `check` / `report` (which warn about one on an
+  already-frozen contract in 1.7.0, naming the entry and the reason and
+  stating that it will block starting in 2.0.0, rather than silently ignoring
+  it). Flag-level (`validateProtectedPathFlag`, used only by
+  `extract --protected-path`) adds two rules on top that apply to a
+  command-line value but not to one already written into a contract: no
+  leading `-` (it would be read as the next flag) and no brace group or
+  character class. A brace group (`src/{a,b}/**`) or a character class
+  (`app/[slug]/**`) is accepted at the contract level and rejected only by
+  the flag, because the matcher in `packages/core/src/budget.ts` treats `{ }
+  [ ]` as literal characters rather than expanding them, and a real git path
+  can contain them -- `app/[slug]/**` is a Next.js or SvelteKit dynamic-route
+  directory, and rejecting it at the contract level would block a working
+  protection on every check that follows. `intent-guard check` / `intent-guard
+  report` in `--trust-base` mode also now name an invalid entry in the head's
+  proposed (unapproved) budget on the proposal line, without changing the
+  exit code, since the base contract still governs the run; an invalid entry
+  on the base's own budget is warned about under the base contract the same
+  way, not blocked, in 1.7.0 (see below). That proposal line is skipped when
+  the head's issues are identical to the base's, so an unchanged bad contract
+  is named once, as a warning, rather than twice.
+
+  **Migration cost:** none on upgrade to 1.7.0. An already-frozen contract
+  that carries a `protected_paths` or `allowed_paths` entry the
+  contract-level rule rejects (leading slash, backslash, surrounding
+  whitespace, `..` segment, stray `.` segment, `./` alone, or an internal
+  empty segment) does not start blocking `check` or `report` on this
+  upgrade: instead, every run of either command warns, naming the entry and
+  the reason and stating that it will block starting in `2.0.0`. The remedy
+  is to edit the contract and run `intent-guard freeze` again before then. In
+  `--trust-base` (pull-request) mode that fix lands the same out-of-band way
+  any re-freeze does: a re-freeze committed on a branch trips the
+  self-approval refusal, so the corrected, re-approved contract has to reach
+  the base ref through the project's normal merge path before the warning
+  clears on pull-request runs (pull requests still pass meanwhile; only the
+  one carrying the re-freeze is blocked, by self-approval). No change is
+  expected in practice: a leading slash, a
+  backslash, or surrounding whitespace in an existing budget entry was
+  already a glob that matched nothing.
+
+## [1.6.0] - 2026-09-26
+
+### Security
+
+- **Bumped `vitest` from `^3.0.5` to `^4.1.11` across the workspace root and
+  `packages/cli`, `packages/core`, `packages/schema`, and `packages/skill`,
+  closing seven Dependabot alerts on GHSA-82fw-gwwq-j7x9 (a path traversal in
+  `@vitest/mocker`, a dev dependency).** The lockfile now resolves
+  `@vitest/mocker`, `@vitest/expect`, `@vitest/spy`, `@vitest/utils`,
+  `@vitest/pretty-format`, `@vitest/runner`, and `@vitest/snapshot` at
+  `4.1.11` alongside `vitest` itself. Done by hand rather than by merging
+  Dependabot's own PR: that PR's regenerated lockfile dropped this
+  repository's `pnpm.overrides` block, which frozen install then rejected
+  with `ERR_PNPM_LOCKFILE_CONFIG_MISMATCH`. The `pnpm.overrides` block
+  (`esbuild`, `fast-uri`, `nanoid`, `postcss`) is unchanged and still present
+  in the regenerated lockfile. No test or vitest config file needed changes
+  for the v3-to-v4 migration; the full workspace suite (659 tests) passes
+  unmodified.
+
+### Added
+
+- `intent-guard extract` takes a repeatable `--protected-path <glob>` flag
+  that appends to `budget.protected_paths` on the drafted contract, in the
+  same shape `intent-guard import-spec` already writes. Each value must be a
+  relative glob as git would print the path: no leading slash, no
+  backslash, no `..` segment, no `.` segment other than a leading `./`, no
+  surrounding whitespace, and no leading `-` (so a following flag cannot be
+  swallowed as the value). Braces and character classes (`{`, `}`, `[`, `]`)
+  are rejected too, because the matcher treats them literally rather than
+  expanding them; `*`, `**`, and `?` are supported. (The leading-`-` check
+  closes a hole where `--protected-path --dry-run` stored `--dry-run` as
+  the glob and the draft was written to disk instead of only printed.)
+  Without the flag, extract writes no `budget` block at all, same as
+  before.
+
+### Tests
+
+- Added a regression test asserting the generated `.intent-guard/index.md`
+  contains no U+2014 (em dash) or U+2013 (en dash) anywhere, covering the
+  active-contract, recent-contracts, constraints, pivots, and corrections
+  sections. Closes the gap the "Rendered markdown uses ASCII `--`" change
+  below left: that fix was not itself pinned by a test.
+
+### Changed
+
+- Moved this repository's own CI and release workflow pins off their prior
+  majors: `actions/checkout@v4` to `@v7`, `actions/setup-node@v4` to `@v7`,
+  and `pnpm/action-setup@v4` to `@v6`, in `.github/workflows/ci.yml` and
+  `.github/workflows/release.yml`. `scripts/tests/release-kind.test.mjs`
+  asserts the release job's step list including these exact pins, so its
+  `STEPS_BEFORE_DECISION` fixture was updated to match.
 - A constraint whose `source` is a prose rules file (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, or cursor rules) is advisory-only: a strong match is still reported, with the matched term in the message, but it never raises `constraint_violation`, `criticalViolated`, or the exit code. This holds even after `intent-guard freeze` writes the constraint into the frozen contract, because freezing does not change its `source`. The only route to a blocking constraint is `intent-guard correct --promote`, which records `source: user-correction`.
 - `intent-guard check --previous-contract` now scores both contracts with the loaded drift thresholds, including `strong_coverage` and `partial_coverage`.
-- The action hardening drift check pins the npm 10.5.2 floor comparisons, the version-shape regex and its occurrence count, `npm install` with `--ignore-scripts`, and the `npm audit signatures` subshell. Each pin was proven by deleting the real line while comment copies survived. `IG_TAG_*` is now `IG_TAG_SCANNER_*`. `pnpm lint` runs the family hygiene guard (hash blocklist, machine paths, em dash and en dash) and CI runs it. README states the npm floor, the Node 20.13.0 remediation, and that action tag v1.5.3 installs package 1.5.2.
+- The action hardening drift check pins the npm 10.5.2 floor comparisons, the version-shape regex and its occurrence count, `npm install` with `--ignore-scripts`, and the `npm audit signatures` subshell. Each pin was proven by deleting the real line while comment copies survived. `IG_TAG_*` is now `IG_TAG_SCANNER_*`. `pnpm lint` runs the family hygiene guard (hash blocklist, machine paths, em dash and en dash) and CI runs it. README states the npm floor, the Node 20.13.0 remediation, and that an action tag and the package it installs can differ.
 - The drift check also pins the three `IG_TAG_SCANNER_*` assignment lines and the Node 20.13.0 remediation printf. The co-author test reads the workflow pattern from the executable line, skipping comments, and matches `cursoragent@cursor.com`, `noreply@anthropic.com`, and `[bot]`.
 - Rendered markdown uses ASCII `--` where it used an em dash: drift-guard headings (`Drift guard -- hard block` and the confirm, warning, and trending forms), the session-brief heading, and the generated memory index. Consumers matching those strings need to update, and an on-disk INDEX.md reports stale once after upgrade until it is regenerated.
 - The README version table now shows the no-leading-zero shape the action enforces. The old `^[0-9]+\.[0-9]+\.[0-9]+$` would accept `01.5.3`, which the 1.5.3 action release refuses.
@@ -758,7 +2012,7 @@ working once its hooks and imports point at the new names.
 - **`pnpm dogfood:claude-hooks`** -- repeatable Claude Code lifecycle fixture
   (settings sample + SessionStart brief + Stop-check block/pass + shared Git
   gate). Validation note:
-  [docs/validation/claude-hook-dogfood-2026-07-21.md](./docs/validation/claude-hook-dogfood-2026-07-21.md).
+  `docs/validation/claude-hook-dogfood-2026-07-21.md` (since removed from the public tree).
 
 ### Fixed
 
@@ -777,7 +2031,7 @@ working once its hooks and imports point at the new names.
 
 - **`pnpm dogfood:cursor-hooks`** -- repeatable Cursor integration fixture
   (project rule + `hook install` + out-of-scope block / in-scope commit).
-  Validation note: [docs/validation/cursor-hook-dogfood-2026-07-21.md](./docs/validation/cursor-hook-dogfood-2026-07-21.md).
+  Validation note: `docs/validation/cursor-hook-dogfood-2026-07-21.md` (since removed from the public tree).
 
 ### Fixed
 
@@ -833,7 +2087,7 @@ working once its hooks and imports point at the new names.
   from docs, changelog history entries, and dogfood tests; renamed validation
   notes to generic `downstream-app-*` filenames.
 - **CI guard:** `pnpm validate:portfolio-names` fails if blocked product names appear
-  in tracked files (see [CONTRIBUTING.md](./CONTRIBUTING.md#public-repo-hygiene-portfolio-names)).
+  in tracked files (see [CONTRIBUTING.md](./CONTRIBUTING.md#public-repo-hygiene)).
 - **Cursor rule:** `integrations/cursor/no-portfolio-names.mdc` for maintainers (copy to
   `.cursor/rules/`).
 
@@ -954,7 +2208,7 @@ breaking changes require a major version bump.
 
 ### Added
 
-- **v1 launch path.** [v1-launch-checklist.md](./docs/release/v1-launch-checklist.md),
+- **v1 launch path.** `docs/release/v1-launch-checklist.md` (since removed from the public tree),
   [stability-policy.md](./docs/release/stability-policy.md), and
   `scripts/dogfood-app.sh` for consuming app dogfood before `1.0.0`.
 - **npm package READMEs** for `@vaultcompass/conductor-{schema,core,skill,cli}` and

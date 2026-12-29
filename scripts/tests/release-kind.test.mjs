@@ -21,10 +21,11 @@
 
 import { describe, expect, it } from "vitest";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { parse as parseYaml } from "yaml";
 
 import {
   EXACT_SEMVER,
@@ -524,6 +525,9 @@ describe(".github/workflows/release.yml wiring", () => {
   // the same thing right up until the output is empty or missing, at which
   // point it publishes on a run that decided nothing.
   const GATE = "steps.kind.outputs.action_only == 'false'";
+  // The publish job cannot read steps.kind. Its gate is the output prepare
+  // forwarded, spelled the same positive way.
+  const PUBLISH_GATE = "needs.prepare.outputs.action_only == 'false'";
 
   // The release job's steps sit at six spaces in this file (jobs.release
   // itself is nested one level deeper than in the sibling repositories'
@@ -569,57 +573,101 @@ describe(".github/workflows/release.yml wiring", () => {
     return steps;
   }
 
-  // Only the "release" job's own text: its steps and the smoke-published
-  // job's steps sit at the SAME indentation (each job's own "steps:" list
-  // starts a fresh nesting level from that job's "name:"/"needs:" block),
-  // so parseSteps cannot tell them apart by indentation alone. Cutting the
-  // text at the next top-level job key is what keeps this suite reading
-  // only the job it claims to.
-  const releaseJobText = workflow.slice(0, workflow.indexOf("\n  smoke-published:"));
-  const releaseJobSteps = () => parseSteps(releaseJobText);
+  // prepare and the publish job both indent steps at six spaces, and so
+  // does smoke, so each job is sliced out before it is parsed. Cutting at
+  // the next top-level job key is what keeps this suite reading only the
+  // job it claims to.
+  const prepareText = workflow.slice(workflow.indexOf("\n  prepare:"), workflow.indexOf("\n  release:"));
+  const publishText = workflow.slice(workflow.indexOf("\n  release:"), workflow.indexOf("\n  github-release:"));
+  const githubReleaseText = workflow.slice(
+    workflow.indexOf("\n  github-release:"),
+    workflow.indexOf("\n  smoke-published:"),
+  );
+  const releaseJobSteps = () => parseSteps(prepareText);
+  const publishJobSteps = () => parseSteps(publishText);
+  const githubReleaseJobSteps = () => parseSteps(githubReleaseText);
 
   // Every step that exists to protect or perform a publish. The code gates
   // (install, build, the portfolio-name guard, test, release smoke) are NOT
   // here: they run on both kinds of release, because this workflow never
   // learns whether they already ran on the exact commit that got tagged,
   // and an action-only release's payload is exactly what those gates cover.
-  const GATED_STEPS = ["Publish to npm"];
+  const GATED_STEPS = [
+    "Pack the publishable tarballs",
+    "Check the packed tarballs match their packages",
+    "Upload the packed tarballs",
+  ];
+
+  // Every step in the job that holds id-token, in order. Checkout and
+  // Node setup are ungated; everything that publishes is gated.
+  const PUBLISH_JOB_STEPS = [
+    "uses:actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1",
+    "uses:actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0",
+    "Upgrade npm for OIDC trusted publishing",
+    "Download the packed tarballs",
+    "Publish to npm",
+  ];
+
+  // Every step in the job that holds contents: write, in order. Both kinds
+  // of release cut a GitHub Release, one body each, and nothing else runs
+  // there: no checkout, no install, no Node.
+  const GITHUB_RELEASE_JOB_STEPS = ["Create GitHub Release", "Create GitHub Release (action-only)"];
 
   // Every step before the decision, in order.
   const STEPS_BEFORE_DECISION = [
-    "uses:actions/checkout@v4",
-    "uses:pnpm/action-setup@v4",
-    "uses:actions/setup-node@v4",
+    "uses:actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1",
+    "uses:pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1",
+    "uses:actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0",
     "Assert the tagged commit is on main",
   ];
 
-  // Every step from the decision to the end of the release job, gated or
-  // not, in order. The set assertion below cannot see a NEW ungated step --
-  // that is what this list is for: inserting anything after the decision,
+  // Every step from the decision to the end of the prepare job, gated or
+  // not, in order. The set assertion below cannot see a NEW ungated step.
+  // That is what this list is for: inserting anything after the decision,
   // named or unnamed, fails until somebody states which side of the gate it
-  // belongs on.
+  // belongs on. The publish job has its own list, for the same reason.
   const STEPS_AFTER_DECISION = [
     "Install",
     "Build",
+    "Typecheck",
     "Portfolio name guard",
+    "Lint (public repository hygiene guard)",
     "Test",
     "Release smoke",
     ...GATED_STEPS,
-    "Create GitHub Release",
-    "Create GitHub Release (action-only)",
   ];
 
   it("gates exactly the publish-side steps on the decision step output", () => {
     const gated = releaseJobSteps()
       .filter((step) => step.if === GATE)
       .map((step) => step.id);
-    // "Create GitHub Release" carries the same gate and is asserted
-    // separately below, with the body claim it guards.
-    expect(gated.sort()).toEqual([...GATED_STEPS, "Create GitHub Release"].sort());
+    expect(gated.sort()).toEqual([...GATED_STEPS].sort());
+
+    const publishGated = publishJobSteps()
+      .filter((step) => step.if === PUBLISH_GATE)
+      .map((step) => step.id);
+    expect(publishGated.sort()).toEqual(
+      ["Upgrade npm for OIDC trusted publishing", "Download the packed tarballs", "Publish to npm"].sort(),
+    );
+
+    // "Create GitHub Release" carries the same gate in its own job, and is
+    // asserted again below with the body claim it guards.
+    const releaseGated = githubReleaseJobSteps()
+      .filter((step) => step.if === PUBLISH_GATE)
+      .map((step) => step.id);
+    expect(releaseGated).toEqual(["Create GitHub Release"]);
   });
 
   it("runs the code gates on both kinds of release", () => {
-    const ungated = ["Install", "Build", "Portfolio name guard", "Test", "Release smoke"];
+    const ungated = [
+      "Install",
+      "Build",
+      "Typecheck",
+      "Portfolio name guard",
+      "Lint (public repository hygiene guard)",
+      "Test",
+      "Release smoke",
+    ];
     for (const name of ungated) {
       const step = releaseJobSteps().find((s) => s.id === name);
       expect(step).toBeDefined();
@@ -632,6 +680,8 @@ describe(".github/workflows/release.yml wiring", () => {
     const from = ids.indexOf("Decide the release kind, and refuse a tag that is neither");
     expect(from).toBeGreaterThan(-1);
     expect(ids.slice(from + 1)).toEqual(STEPS_AFTER_DECISION);
+    expect(publishJobSteps().map((step) => step.id)).toEqual(PUBLISH_JOB_STEPS);
+    expect(githubReleaseJobSteps().map((step) => step.id)).toEqual(GITHUB_RELEASE_JOB_STEPS);
   });
 
   it("accounts for every step in the whole release job, from checkout onward, in order", () => {
@@ -659,13 +709,13 @@ describe(".github/workflows/release.yml wiring", () => {
     const publishClaims = workflow.match(/Published @vaultcompass\/intent-guard packages to npm/g) ?? [];
     expect(publishClaims).toHaveLength(1);
 
-    const release = releaseJobSteps().find((step) => step.id === "Create GitHub Release");
-    expect(release.if).toBe(GATE);
+    const release = githubReleaseJobSteps().find((step) => step.id === "Create GitHub Release");
+    expect(release.if).toBe(PUBLISH_GATE);
 
-    const actionOnlyRelease = releaseJobSteps().find(
+    const actionOnlyRelease = githubReleaseJobSteps().find(
       (step) => step.id === "Create GitHub Release (action-only)",
     );
-    expect(actionOnlyRelease.if).toBe("steps.kind.outputs.action_only == 'true'");
+    expect(actionOnlyRelease.if).toBe("needs.prepare.outputs.action_only == 'true'");
     expect(workflow).toContain("Nothing was published to npm by this release.");
   });
 
@@ -712,14 +762,94 @@ describe(".github/workflows/release.yml wiring", () => {
     ].map((match) => match[1]);
     expect(decisionDirs.length).toBeGreaterThan(0);
 
-    const forPkgMatch = workflow.match(/for pkg in ([^;]+); do/);
-    expect(forPkgMatch).not.toBeNull();
-    const publishDirs = forPkgMatch[1]
-      .trim()
-      .split(/\s+/)
-      .map((dir) => dir.replace(/^packages\//, ""));
+    const publishDirs = [...workflow.matchAll(/^ {10}publish_one packages\/([a-z0-9_-]+) /gm)].map(
+      (match) => match[1],
+    );
+    expect(publishDirs.length).toBeGreaterThan(0);
 
     expect(new Set(publishDirs)).toEqual(new Set(decisionDirs));
+  });
+
+  // The text of one prepare step, from its "- name:" line to the next step.
+  function prepareStepText(name) {
+    const start = prepareText.indexOf(`\n      - name: ${name}\n`);
+    expect(start).toBeGreaterThan(-1);
+    const next = prepareText.indexOf("\n      - ", start + 1);
+    return prepareText.slice(start, next === -1 ? undefined : next);
+  }
+
+  it("packs each published package by directory, into an absolute destination", () => {
+    // On pnpm 9, "pnpm --filter <name> pack" in a multi-package workspace
+    // exits 1 with "Unknown option: 'recursive'". This repository floats
+    // pnpm 10, which accepts it, but --dir is correct on both majors and is
+    // what the sibling gates use. With --dir, a relative destination lands
+    // under the package directory rather than where the upload step looks.
+    const pack = prepareStepText("Pack the publishable tarballs");
+    expect(pack).not.toContain("--filter");
+    const order = ["schema", "core", "skill", "cli"].map((dir) => {
+      const command = `pnpm --dir packages/${dir} pack --pack-destination "\${GITHUB_WORKSPACE}/pack-out/${dir}"`;
+      expect(pack).toContain(command);
+      return pack.indexOf(command);
+    });
+    expect(order).toEqual([...order].sort((a, b) => a - b));
+  });
+
+  it("checks every packed tarball against the package it was packed from", () => {
+    const check = prepareStepText("Check the packed tarballs match their packages");
+    expect(check).toContain("set -euo pipefail");
+    expect(check).toContain("for dir in schema core skill cli; do");
+    expect(check).toContain("package/package.json");
+    expect(check).toContain("require('./packages/${dir}/package.json')");
+    expect(check).toContain("::error::");
+  });
+
+  it("keeps the publish token off the job that installs dependencies", () => {
+    expect(prepareText).not.toMatch(/^ {6}id-token:/m);
+    expect(publishText).toMatch(/^ {6}id-token: write$/m);
+    expect(publishText).toContain("needs: prepare");
+  });
+
+  // The permission keys one job grants, from its own permissions block.
+  function jobGrants(text) {
+    const block = /\n {4}permissions:\n((?: {6}[^\n]*\n)+)/.exec(text);
+    expect(block).not.toBeNull();
+    return block[1]
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line !== "" && !line.startsWith("#"));
+  }
+
+  it("gives the publish job the OIDC token and no repository write", () => {
+    // Nothing in the publish job writes to the repository, so contents
+    // stays read. The write lives in github-release, which never sees the
+    // token.
+    expect(jobGrants(publishText)).toEqual(["contents: read", "id-token: write"]);
+  });
+
+  it("cuts the GitHub Release in its own job, after the publish, with contents write only", () => {
+    // A separate job so a failed Release can be re-run on its own. Re-running
+    // the publish job does not fail at the publish, which skips a version
+    // already on the registry; it fails at the artifact download once the
+    // packed tarballs' one-day retention has passed.
+    expect(githubReleaseText.length).toBeGreaterThan(0);
+    expect(githubReleaseText).toMatch(/^ {4}needs: \[prepare, release\]$/m);
+    expect(jobGrants(githubReleaseText)).toEqual(["contents: write"]);
+    expect(githubReleaseText).not.toMatch(/^ {4}environment:/m);
+    expect(githubReleaseText).not.toContain("actions/checkout");
+    expect(githubReleaseText).not.toMatch(/\b(?:pnpm|npm|yarn) (?:install|ci|add)\b/);
+    expect(githubReleaseText).not.toContain("actions/setup-node");
+    expect(githubReleaseText).not.toMatch(/^ {6}id-token:/m);
+    // The smoke job still waits on the publish, not on the Release page.
+    const smokeText = workflow.slice(workflow.indexOf("\n  smoke-published:"));
+    expect(smokeText).toMatch(/^ {4}needs: release$/m);
+  });
+
+  it("gives the GitHub Release job no job-level if, so it runs only after a successful publish", () => {
+    // With no "if:" the job takes the default success() and waits on both
+    // prepare and release. An "if: always()" or similar would let it cut a
+    // Release page announcing a publish that failed.
+    // A quoted key ("if": or 'if':) is the same key to YAML and to GitHub.
+    expect(githubReleaseText).not.toMatch(/^ {4}(?:if|"if"|'if') *:/m);
   });
 
   it("calls the decision script from a step with the id the conditions read", () => {
@@ -731,10 +861,267 @@ describe(".github/workflows/release.yml wiring", () => {
     const ids = releaseJobSteps().map((step) => step.id);
     const decisionAt = ids.indexOf("Decide the release kind, and refuse a tag that is neither");
     const installAt = ids.indexOf("Install");
-    const publishAt = ids.indexOf("Publish to npm");
+    const publishAt = publishJobSteps().map((step) => step.id).indexOf("Publish to npm");
     expect(decisionAt).toBeGreaterThan(-1);
     expect(installAt).toBeGreaterThan(decisionAt);
-    expect(publishAt).toBeGreaterThan(decisionAt);
+    expect(publishAt).toBeGreaterThan(-1);
+    expect(publishText).toContain("needs: prepare");
+  });
+});
+
+// The 2026-10-28 workflow hardening. The release-kind checks above read
+// step names, so they stay green if the token, the publish environment,
+// an action pin, or checkout credentials change. These assertions read
+// the workflow files themselves.
+describe(".github/workflows hardening", () => {
+  const workflowDir = path.join(ROOT, ".github", "workflows");
+
+  function workflowNames() {
+    return readdirSync(workflowDir)
+      .filter((name) => name.endsWith(".yml") || name.endsWith(".yaml"))
+      .sort();
+  }
+
+  function readWorkflow(name) {
+    return readFileSync(path.join(workflowDir, name), "utf8");
+  }
+
+  // The first column-0 permissions key. Job blocks are indented, so they
+  // are not part of this list.
+  function topLevelPermissions(text) {
+    const match = /^permissions:[ \t]*(.*)$/m.exec(text);
+    if (match === null) return null;
+    const inline = match[1].trim();
+    if (inline !== "") return [inline];
+    const grants = [];
+    const lines = text.slice(match.index + match[0].length).split("\n").slice(1);
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (trimmed === "" || trimmed.startsWith("#")) continue;
+      if (!/^ {2}\S/.test(line)) break;
+      grants.push(trimmed);
+    }
+    return grants;
+  }
+
+  function disallowedGrants(text) {
+    const grants = topLevelPermissions(text);
+    if (grants === null) return ["missing top-level permissions"];
+    const allowed = new Set(["contents: read"]);
+    // security-events: write is the SARIF upload grant. It is allowed at
+    // the top only in a workflow with a step that uploads a SARIF log: a
+    // parsed uses: of codeql-action/upload-sarif, or of codeql-action/analyze,
+    // which uploads its own. The words in a comment never count.
+    const uploadsSarif = parsedJobs(text).some(({ job }) =>
+      jobSteps(job).some(
+        (step) =>
+          typeof step.uses === "string" &&
+          /^github\/codeql-action\/(?:upload-sarif|analyze)@/.test(step.uses),
+      ),
+    );
+    if (uploadsSarif) allowed.add("security-events: write");
+    return grants.filter((grant) => !allowed.has(grant));
+  }
+
+  // Each job, parsed. Parsing rather than matching text means a comment is
+  // never read as a value and a one-line `run:` is read like a block one
+  // (the 2026-11-06 audit's N3).
+  function parsedJobs(text) {
+    const doc = parseYaml(text) ?? {};
+    return Object.entries(doc.jobs ?? {}).map(([id, job]) => ({ id, job: job ?? {} }));
+  }
+
+  function jobSteps(job) {
+    return Array.isArray(job.steps) ? job.steps.filter((step) => step && typeof step === "object") : [];
+  }
+
+  // Whether one shell command publishes a package: npm with publish after
+  // any flags and their values (npm --provenance publish, npm -w pkg
+  // publish), pnpm publish the same way, and yarn npm publish. A run value
+  // is split into commands on newlines and the shell's ; & | separators,
+  // then into words, so a one-line run: reads like a block one.
+  function commandPublishes(words) {
+    for (let i = 0; i < words.length; i += 1) {
+      const name = words[i].split("/").pop();
+      if (name !== "npm" && name !== "pnpm") continue;
+      if (words.slice(i + 1).includes("publish")) return true;
+    }
+    return false;
+  }
+
+  function runPublishes(run) {
+    return run
+      .split(/[\n;&|]+/)
+      .map((command) => command.trim().split(/\s+/).map((word) => word.replace(/^["']|["']$/g, "")))
+      .some(commandPublishes);
+  }
+
+  function publishesToNpm(job) {
+    return jobSteps(job).some((step) => typeof step.run === "string" && runPublishes(step.run));
+  }
+
+  function environmentName(job) {
+    const env = job.environment;
+    if (typeof env === "string") return env;
+    if (env && typeof env === "object" && typeof env.name === "string") return env.name;
+    return null;
+  }
+
+  // The value of a uses key, with a trailing version comment removed.
+  function usesRefs(text) {
+    const refs = [];
+    const re = /^[ \t]*(?:-[ \t]+)?uses:[ \t]*(.*)$/gm;
+    let match;
+    while ((match = re.exec(text)) !== null) {
+      let value = match[1].trim();
+      const commentAt = value.search(/\s+#/);
+      if (commentAt !== -1) value = value.slice(0, commentAt).trim();
+      if (
+        (value.startsWith('"') && value.endsWith('"')) ||
+        (value.startsWith("'") && value.endsWith("'"))
+      ) {
+        value = value.slice(1, -1);
+      }
+      refs.push(value);
+    }
+    return refs;
+  }
+
+  function isFullShaPin(ref) {
+    const at = ref.lastIndexOf("@");
+    if (at <= 0) return false;
+    return /^[0-9a-f]{40}$/.test(ref.slice(at + 1));
+  }
+
+  function checkoutSteps(text) {
+    return parsedJobs(text).flatMap(({ id, job }) =>
+      jobSteps(job)
+        .filter((step) => typeof step.uses === "string" && step.uses.startsWith("actions/checkout@"))
+        .map((step) => ({ id, step })),
+    );
+  }
+
+  // Parsed, so `persist-credentials: true # persist-credentials: false`
+  // reads as true. The value must be the boolean false.
+  function checkoutStepsMissingCredentialsOff(text) {
+    return checkoutSteps(text)
+      .filter(({ step }) => step.with?.["persist-credentials"] !== false)
+      .map(({ id, step }) => `${id}: ${step.name ?? step.uses}`);
+  }
+
+  it("keeps top-level permissions to contents read, plus security-events write only where SARIF is uploaded", () => {
+    const names = workflowNames();
+    expect(names).toEqual(expect.arrayContaining(["ci.yml", "codeql.yml", "release.yml"]));
+    for (const name of names) {
+      const extra = disallowedGrants(readWorkflow(name));
+      expect({ name, extra }).toEqual({ name, extra: [] });
+    }
+  });
+
+  it("puts every job that runs npm publish, in any workflow, inside the npm-publish environment", () => {
+    let total = 0;
+    for (const name of workflowNames()) {
+      for (const { id, job } of parsedJobs(readWorkflow(name))) {
+        if (!publishesToNpm(job)) continue;
+        total += 1;
+        expect({ name, id, environment: environmentName(job) }).toEqual({ name, id, environment: "npm-publish" });
+      }
+    }
+    expect(total).toBeGreaterThan(0);
+  });
+
+  it("pins every action in every workflow to a 40-character commit SHA", () => {
+    const names = workflowNames();
+    expect(names).toEqual(expect.arrayContaining(["ci.yml", "release.yml"]));
+    for (const name of names) {
+      const bad = usesRefs(readWorkflow(name)).filter((ref) => !isFullShaPin(ref));
+      expect({ name, bad }).toEqual({ name, bad: [] });
+    }
+  });
+
+  it("sets persist-credentials false on every checkout", () => {
+    let total = 0;
+    for (const name of workflowNames()) {
+      const missing = checkoutStepsMissingCredentialsOff(readWorkflow(name));
+      total += checkoutSteps(readWorkflow(name)).length;
+      expect({ name, missing }).toEqual({ name, missing: [] });
+    }
+    expect(total).toBeGreaterThan(0);
+  });
+
+  // The 2026-12-09 audit's M2. In a job that runs the conductor action,
+  // nothing before that step may run code from the pull request: no
+  // install, build, test or repository script, no local action, and no
+  // dependency cache restore. An install runs the head's own root lifecycle
+  // scripts, which can write GITHUB_ENV or GITHUB_PATH before the gates
+  // start. This is an allowlist, not a denylist: a step before the action
+  // is a checkout, a setup-node with no cache, or a run step named in
+  // PRE_GATE_RUN_STEPS, so a new step there is added here on purpose.
+  const PRE_GATE_RUN_STEPS = new Set(["Refuse pull requests with bot co-author trailers"]);
+
+  // null when the job does not run the conductor action; otherwise the
+  // steps before it that are not allowed there.
+  function stepsBeforeGatesNotAllowed(job) {
+    const steps = jobSteps(job);
+    const at = steps.findIndex(
+      (step) => typeof step.uses === "string" && step.uses.startsWith("vaultcompasshq/conductor@"),
+    );
+    if (at === -1) return null;
+    return steps
+      .slice(0, at)
+      .filter((step) => {
+        if (typeof step.uses === "string" && step.run === undefined) {
+          if (step.uses.startsWith("actions/checkout@")) return false;
+          if (step.uses.startsWith("actions/setup-node@")) {
+            const options = step.with ?? {};
+            return (
+              options.cache !== undefined ||
+              options["cache-dependency-path"] !== undefined ||
+              options["package-manager-cache"] !== false
+            );
+          }
+          return true;
+        }
+        if (typeof step.run === "string" && step.uses === undefined) return !PRE_GATE_RUN_STEPS.has(step.name);
+        return true;
+      })
+      .map((step) => step.name ?? step.uses ?? step.run ?? "(a step with neither uses nor run)");
+  }
+
+  it("runs nothing from the pull request before the conductor action in any job", () => {
+    let total = 0;
+    for (const name of workflowNames()) {
+      for (const { id, job } of parsedJobs(readWorkflow(name))) {
+        const bad = stepsBeforeGatesNotAllowed(job);
+        if (bad === null) continue;
+        total += 1;
+        expect({ name, id, bad }).toEqual({ name, id, bad: [] });
+      }
+    }
+    // The guardrails job in ci.yml at least, so this cannot pass by finding
+    // no conductor step at all.
+    expect(total).toBeGreaterThan(0);
+  });
+
+  it("goes red on an install, a pnpm setup, a dependency cache and a local action before the gates", () => {
+    const checkout = { uses: "actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0" };
+    const gates = { name: "Run the guardrail gates", uses: "vaultcompasshq/conductor@f84527160ff9ae193dc8225893ce5fb4f1ff0e40" };
+    const after = { name: "Test after the gates", run: "pnpm install --frozen-lockfile && pnpm test" };
+    const job = (...steps) => ({ steps: [checkout, ...steps, gates, after] });
+    const node = (options) => ({ uses: "actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1", with: options });
+    const nodeOk = node({ "node-version": 22, "package-manager-cache": false });
+    expect(stepsBeforeGatesNotAllowed(job(nodeOk))).toEqual([]);
+    expect(stepsBeforeGatesNotAllowed(job(nodeOk, { name: "Install", run: "pnpm install --frozen-lockfile" }))).toEqual(["Install"]);
+    expect(stepsBeforeGatesNotAllowed(job({ run: "node scripts/x.mjs" }))).toEqual(["node scripts/x.mjs"]);
+    expect(stepsBeforeGatesNotAllowed(job({ uses: "pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413" }))).toHaveLength(1);
+    expect(stepsBeforeGatesNotAllowed(job({ uses: "./.github/actions/setup" }))).toEqual(["./.github/actions/setup"]);
+    expect(stepsBeforeGatesNotAllowed(job(node({ "node-version": 22, "package-manager-cache": false, cache: "pnpm" })))).toHaveLength(1);
+    expect(stepsBeforeGatesNotAllowed(job(node({ "node-version": 22 })))).toHaveLength(1);
+    // A run step on the allowlist is refused once its name changes.
+    expect(stepsBeforeGatesNotAllowed(job({ name: "Refuse pull requests with bot co-author trailers", run: "echo ok" }))).toEqual([]);
+    expect(stepsBeforeGatesNotAllowed(job({ name: "Something else", run: "echo ok" }))).toEqual(["Something else"]);
+    // A job with no conductor step is not this rule's business.
+    expect(stepsBeforeGatesNotAllowed({ steps: [{ run: "pnpm install" }] })).toBeNull();
   });
 });
 

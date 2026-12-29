@@ -13,7 +13,9 @@ export {
 export {
   DEFAULT_CONSTRAINT_FILES,
   constraintRuleTexts,
+  dedupeRules,
   extractConstraintsFromMarkdown,
+  type RuleReplacement,
   loadAllConstraints,
   loadConstraintFiles,
   loadCursorRules,
@@ -69,13 +71,31 @@ export {
   type BudgetSeverity,
 } from "./budget.js";
 export {
+  describeBudgetPathIssue,
+  describeBudgetPathIssues,
+  validateBudgetGlob,
+  validateBudgetPaths,
+  validateProtectedPathFlag,
+  type BudgetPathIssue,
+  type BudgetPathRule,
+} from "./budget-paths.js";
+export {
   DRIFT_LOG_FILE,
   appendDriftEvent,
   driftLogPath,
   type DriftLogEvent,
 } from "./drift-log.js";
-export { draftContract, generateContractId, type DraftContractInput } from "./extract.js";
+export {
+  ORIGINAL_ASK_MAX,
+  draftContract,
+  draftContractDetailed,
+  generateContractId,
+  type DraftContractInput,
+  type DraftDetails,
+} from "./extract.js";
 export { formatDriftMessage } from "./format-drift.js";
+export { suggestPathBudgets } from "./path-suggestions.js";
+export { gitSpawnEnv } from "./git-env.js";
 export {
   initConductor,
   INIT_GITIGNORE_HINT,
@@ -120,6 +140,7 @@ export {
 } from "./tokenize.js";
 export {
   checkGate,
+  NO_CONTRACT_SKIP_REASON,
   type GateResult,
   type GateStatus,
   type CheckGateOptions,

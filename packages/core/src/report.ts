@@ -84,6 +84,8 @@ export interface BuildReportOptions {
    * reading the pull request's own claim about itself.
    */
   trustBase?: string;
+  /** The --base ref, passed to the gate only to name a missing --trust-base. */
+  base?: string;
 }
 
 function evidenceTokens(signals: DriftSignals): Set<string> {
@@ -167,6 +169,7 @@ export function buildConductorReport(
     requireFrozen: options.requireFrozen,
     signals,
     ...(options.trustBase === undefined ? {} : { trustBase: options.trustBase }),
+    ...(options.base ? { base: options.base } : {}),
   });
 
   const trustBase = options.trustBase;
@@ -252,6 +255,9 @@ export function renderConductorReportMarkdown(report: ConductorReport): string {
     "# Intent Guard report",
     "",
     `Status: ${report.status}`,
+    // An ok that checked nothing says so on the next line (the 2026-11-01
+    // audit's B2), so the text agrees with the JSON's gate.skipReason.
+    ...(report.gate.skipReason === undefined ? [] : [`Skipped: ${report.gate.skipReason}`]),
     `Recommendation: ${report.recommendation}`,
   ];
 
@@ -292,6 +298,12 @@ export function renderConductorReportMarkdown(report: ConductorReport): string {
   section(lines, "Gate", report.gate.reasons.length > 0
     ? report.gate.reasons.map((reason) => `- ${reason}`)
     : ["- No blocking gate reasons."]);
+
+  section(
+    lines,
+    "Gate warnings",
+    report.gate.warnings.map((warning) => `- ${warning}`),
+  );
 
   if (report.gate.drift) {
     const drift = report.gate.drift;

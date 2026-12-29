@@ -30,6 +30,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -537,6 +538,9 @@ const AMBIENT = new Set([
   "HOME",
   "IFS",
   "BASH_REMATCH",
+  // Set by bash after every pipeline, like BASH_REMATCH after a match: the
+  // run step reads the gate's own status out of it in text mode.
+  "PIPESTATUS",
 ]);
 
 function referencedVariables(script: string): string[] {
@@ -621,7 +625,7 @@ describe("action.yml installs the gate from outside the tree it judges", () => {
       "install",
       "-g",
       "--ignore-scripts",
-      "@vaultcompass/intent-guard@1.5.2",
+      "@vaultcompass/intent-guard@1.13.1",
     ]);
   });
 
@@ -858,6 +862,35 @@ describe("action.yml runs the installed binary and nothing else", () => {
     expect(run.outputs).toMatch(/result_file=.*out\/result\.json/);
   });
 
+  it("refuses to write through a symlinked directory the checkout carries", () => {
+    // The checkout is the head's tree, so a committed `out -> .github` link
+    // would turn an innocent json-output into a write inside .github/.
+    const harness = makeHarness({ "json-output": "out/result.json" });
+    mkdirSync(join(harness.workspace, ".github", "workflows"), { recursive: true });
+    symlinkSync(".github", join(harness.workspace, "out"));
+    runInstall(harness);
+    const run = runGate(harness);
+    expect(run.status).not.toBe(0);
+    expect(run.stdout).toMatch(/::error::.*`json-output`.*symlink/);
+    expect(existsSync(join(harness.workspace, ".github", "result.json"))).toBe(false);
+    expect(run.argv).toEqual([]);
+  });
+
+  it("refuses to write through a symlink at the target path itself", () => {
+    const harness = makeHarness({ "json-output": "out/result.json" });
+    mkdirSync(join(harness.workspace, ".github", "workflows"), { recursive: true });
+    writeFileSync(join(harness.workspace, ".github", "workflows", "ci.yml"), "keep\n", "utf8");
+    mkdirSync(join(harness.workspace, "out"));
+    symlinkSync("../.github/workflows/ci.yml", join(harness.workspace, "out", "result.json"));
+    runInstall(harness);
+    const run = runGate(harness);
+    expect(run.status).not.toBe(0);
+    expect(run.stdout).toMatch(/::error::.*`json-output`.*symlink/);
+    expect(readFileSync(join(harness.workspace, ".github", "workflows", "ci.yml"), "utf8")).toBe(
+      "keep\n",
+    );
+  });
+
   it("publishes no result file when the gate died before writing one", () => {
     // Exit 2 in JSON mode leaves the redirect target created and empty. A
     // `result-file` output pointing at an empty file is worse than none: the
@@ -931,7 +964,7 @@ describe("action.yml validates its inputs before a shell sees them", () => {
     // the run, a value beginning with a dot or ending in .tgz is read by npm
     // as a PATH, and a leading-zero string is invalid semver so npm reads it
     // as a dist-tag too.
-    expect(runValidate({ version: "1.5.2" }).status).toBe(0);
+    expect(runValidate({ version: "1.13.1" }).status).toBe(0);
     for (const rejected of [
       ".",
       "..",
@@ -993,6 +1026,32 @@ describe("action.yml validates its inputs before a shell sees them", () => {
     expect(refused.stdout).toMatch(/\.github/);
   });
 
+  it("refuses the same directory spelled another way", () => {
+    // A leading ./, a doubled slash, or another letter case all name the same
+    // directory to the filesystem (case on a case-insensitive one).
+    for (const spelling of [
+      "./.github/intent.json",
+      "././.github/intent.json",
+      ".//.github/intent.json",
+      ".GITHUB/intent.json",
+      "./.GitHub",
+      // Windows drops trailing dots from a path segment, so these name the
+      // same directory there.
+      ".github./intent.json",
+      ".github../intent.json",
+      "./.GitHub./intent.json",
+    ]) {
+      const refused = runValidate({ "json-output": spelling });
+      expect([spelling, refused.status]).toEqual([spelling, 1]);
+      expect(refused.stdout).toMatch(/::error::.*`json-output`/);
+    }
+  });
+
+  it("still accepts a path that only starts with the same letters", () => {
+    expect(runValidate({ "json-output": ".github-results/intent.json" }).status).toBe(0);
+    expect(runValidate({ "json-output": "out/.github.json" }).status).toBe(0);
+  });
+
   it("refuses a paths value whose second line climbs out of the workspace", () => {
     // `read` stops at the first newline, so a two-line value had its first
     // element validated and its second element validated by nothing, and the
@@ -1023,7 +1082,7 @@ describe("action.yml validates its inputs before a shell sees them", () => {
   });
 
   it("refuses a push run that named neither base nor paths", () => {
-    // The gate fails closed on an empty path set, so there is nothing
+    // The gate passes on an empty path set, so there is nothing
     // sensible to default to off a pull request: a run with no paths would
     // pass every push for the wrong reason.
     const refused = runValidate({}, PUSH_EVENT);
@@ -1049,19 +1108,36 @@ describe("action.yml validates its inputs, pinning the gate backward on a pull r
   }
 
   // The same validate script, with the tag constant advanced by one minor
-  // version: the action as it will be the day a 1.6.0 gate ships and this tag
+  // version: the action as it will be the day a 1.14.0 gate ships and this tag
   // starts shipping it. NOT here because the rule is invisible on the shipped
-  // file -- it is visible, every published version below 1.5.2 is refused
+  // file -- it is visible, every published version below 1.13.1 is refused
   // there already -- but because this exercises the comparison at a boundary
   // the published set cannot reach today, where the minor leg of the
   // comparison does the work rather than the major leg.
   function scriptWithFutureTag(): string {
-    const future = validateScript.replace(
-      /IG_TAG_SCANNER_MINOR=([0-9]+)/,
-      (_all, digits) => `IG_TAG_SCANNER_MINOR=${Number(digits) + 1}`,
-    );
+    // A minor release resets the patch leg, so the future tag is X.(Y+1).0
+    // whatever patch the shipped tag carries.
+    const future = validateScript
+      .replace(
+        /IG_TAG_SCANNER_MINOR=([0-9]+)/,
+        (_all, digits) => `IG_TAG_SCANNER_MINOR=${Number(digits) + 1}`,
+      )
+      .replace(/IG_TAG_SCANNER_PATCH=([0-9]+)/, "IG_TAG_SCANNER_PATCH=0");
     expect(future).not.toBe(validateScript);
     return future;
+  }
+
+  // The same validate script, with the tag constant's PATCH leg raised by
+  // two: this exercises the same-minor-lower-patch arm of the comparison at
+  // a patch no published version has reached, whatever patch the shipped
+  // tag carries.
+  function scriptWithPatchOverride(): string {
+    const patched = validateScript.replace(
+      /IG_TAG_SCANNER_PATCH=([0-9]+)/,
+      (_all, digits) => `IG_TAG_SCANNER_PATCH=${Number(digits) + 2}`,
+    );
+    expect(patched).not.toBe(validateScript);
+    return patched;
   }
 
   function runValidateScript(
@@ -1081,13 +1157,13 @@ describe("action.yml validates its inputs, pinning the gate backward on a pull r
 
   it("refuses a below-tag pin on a pull request, on the shipped file", () => {
     // 1.5.1 is a real published version, well-formed, and it clears the shape
-    // check. It sits below the tag this action ships (1.5.2) and is refused
+    // check. It sits below the tag this action ships (1.13.1) and is refused
     // here rather than several steps later at the gate itself.
     const refused = runValidate({ version: "1.5.1" }, PULL_REQUEST_EVENT);
     expect(refused.status).toBe(1);
     // Both numbers, for the same reason the npm floor names both.
     expect(refused.stdout).toContain("1.5.1");
-    expect(refused.stdout).toContain("1.5.2");
+    expect(refused.stdout).toContain("1.13.1");
     expect(refused.stdout).toMatch(/pull request/);
     expect(refused.stdout).toContain("REMOVE the `version` input");
 
@@ -1112,7 +1188,29 @@ describe("action.yml validates its inputs, pinning the gate backward on a pull r
     const run = runValidateScript(future, { version: "1.5.2" }, PULL_REQUEST_EVENT);
     expect(run.status).toBe(1);
     expect(run.stdout).toContain("1.5.2");
-    expect(run.stdout).toContain("1.6.2");
+    expect(run.stdout).toContain("1.14.0");
+    expect(run.stdout).toMatch(/pull request/);
+    expect(run.stdout).toContain("REMOVE the `version` input");
+  });
+
+  it("refuses a pull request pinned to a lower patch at the same major.minor", () => {
+    // On the shipped file this arm is live: 1.13.0 is published, well-formed,
+    // and sits at the same major.minor with a lower patch than the tag (1.13.1).
+    const shipped = runValidate({ version: "1.13.0" }, PULL_REQUEST_EVENT);
+    expect(shipped.status).toBe(1);
+    expect(shipped.stdout).toContain("1.13.0");
+    expect(shipped.stdout).toContain("1.13.1");
+    expect(shipped.stdout).toMatch(/pull request/);
+    expect(shipped.stdout).toContain("REMOVE the `version` input");
+
+    // Raising the tag's patch leg by 2 as well makes 1.13.2 (same
+    // major.minor, lower patch) a case that arm alone must catch, whatever
+    // patch the shipped tag carries.
+    const patched = scriptWithPatchOverride();
+    const run = runValidateScript(patched, { version: "1.13.2" }, PULL_REQUEST_EVENT);
+    expect(run.status).toBe(1);
+    expect(run.stdout).toContain("1.13.2");
+    expect(run.stdout).toContain("1.13.3");
     expect(run.stdout).toMatch(/pull request/);
     expect(run.stdout).toContain("REMOVE the `version` input");
   });
@@ -1132,10 +1230,10 @@ describe("action.yml validates its inputs, pinning the gate backward on a pull r
   });
 
   it("allows pinning forward on a pull request, and orders numerically", () => {
-    // 1.10.0 is the case a lexicographic comparison gets wrong: it sorts
-    // below 1.6.2 as text and above it as a version.
+    // The helper advances the tag by one minor, so the floor here is 1.14.0.
+    // 1.14.0 and 1.15.0 order above 1.9.x numerically, not as text.
     const future = scriptWithFutureTag();
-    for (const ok of ["1.6.2", "1.6.3", "1.7.0", "1.10.0", "2.0.0", "10.0.0"]) {
+    for (const ok of ["1.14.0", "1.14.1", "1.15.0", "2.0.0", "10.0.0"]) {
       expect([
         ok,
         runValidateScript(future, { version: ok }, PULL_REQUEST_EVENT).status,
@@ -1150,8 +1248,18 @@ describe("action.yml validates its inputs, pinning the gate backward on a pull r
     const shipped = `${tagPart("MAJOR")}.${tagPart("MINOR")}.${tagPart("PATCH")}`;
     expect(runValidate({ version: shipped }, PULL_REQUEST_EVENT).status).toBe(0);
     expect(runValidate({}, PULL_REQUEST_EVENT).status).toBe(0);
-    for (const ok of ["1.5.2", "1.5.3", "1.10.0", "2.0.0"]) {
+    // 1.10.0 is the case a lexicographic comparison gets wrong: it sorts
+    // below 1.9.0 as text and above it as a version. It is refused as
+    // below the shipped tag (1.13.1), as 1.9.0 is, and so is 1.13.0, the
+    // release this tag replaces.
+    for (const ok of ["1.13.1", "1.13.2", "1.14.0", "2.0.0"]) {
       expect([ok, runValidate({ version: ok }, PULL_REQUEST_EVENT).status]).toEqual([ok, 0]);
+    }
+    for (const older of ["1.13.0", "1.12.0", "1.11.0", "1.10.6", "1.10.5", "1.10.4", "1.10.3", "1.10.2", "1.10.1", "1.10.0", "1.9.0", "1.8.1"]) {
+      expect([older, runValidate({ version: older }, PULL_REQUEST_EVENT).status]).toEqual([
+        older,
+        1,
+      ]);
     }
   });
 
@@ -1179,6 +1287,16 @@ describe("action.yml validates its inputs, pinning the gate backward on a pull r
     ).version;
     expect(tag).toBe(cliVersion);
     expect(String(action.inputs?.version?.default ?? "")).toBe(tag);
+  });
+
+  it("keeps the README's documented version default equal to the input default (2026-11-06 audit N8)", () => {
+    // The inputs table is where a reader learns which package a tag installs.
+    // Read from the table row itself, so a stale pin there fails here.
+    const readme = readFileSync(join(ROOT, "README.md"), "utf8");
+    const rows = readme.split("\n").filter((line) => line.startsWith("| `version` |"));
+    expect(rows).toHaveLength(1);
+    const documented = /^\| `version` \| `([^`]+)` \|/.exec(rows[0])?.[1];
+    expect(documented).toBe(String(action.inputs?.version?.default ?? ""));
   });
 
   it("writes the pull-request check accept-only-if, after the version shape check", () => {
@@ -1258,6 +1376,24 @@ describe("action.yml re-raises the real exit code", () => {
     }
   });
 
+  it("says skipped, never ok, when the run recorded a skip reason (2026-11-06 audit B2)", () => {
+    const harness = makeHarness();
+    harness.context.stepOutputs.run = {
+      exit_code: "0",
+      result_file: "",
+      skip_reason: "no contract to check against",
+    };
+    const skipped = execScript(reportScript, {
+      cwd: cwdForStep("report", harness.context),
+      env: { ...ambientFor(harness, PULL_REQUEST_EVENT), ...envForStep("report", harness.context) },
+    });
+    expect(skipped.status).toBe(0);
+    const lastLine = skipped.stdout.trimEnd().split("\n").pop() ?? "";
+    expect(lastLine).toMatch(/^intent-guard: skipped, nothing was checked/);
+    expect(lastLine).toContain("no contract to check against");
+    expect(skipped.stdout).not.toMatch(/gate ok/);
+  });
+
   it("fails on an empty code rather than reading it as a pass", () => {
     // Empty means the run step never got far enough to record anything: an
     // input failed validation, or the step died. That is not a clean run, and
@@ -1267,5 +1403,113 @@ describe("action.yml re-raises the real exit code", () => {
     expect(missing.status).toBe(2);
     expect(missing.stdout).toMatch(/::error::.*did not run/i);
     expect(missing.stdout).not.toMatch(/blocked/i);
+  });
+});
+
+// The 2026-11-06 audit's B2: the report step printed "intent-guard: gate ok."
+// on a run that checked nothing, and in json-output mode that was the only
+// line in the job log. These run the run step and then the report step with
+// the repository's own built CLI as the gate binary, so the skip the report
+// step detects is the one the real CLI prints or writes, not a fixture's.
+describe("action.yml never reports ok when the gate checked nothing (2026-11-06 audit B2)", () => {
+  const CLI = join(ROOT, "packages/cli/dist/intent-guard.js");
+
+  const FROZEN_CONTRACT = [
+    "contract_id: ic-20261106-aaaaaa",
+    "version: 1.0.0",
+    "original_ask: Update the readme usage docs.",
+    "in_scope:",
+    "  - Update the README usage documentation",
+    "out_of_scope:",
+    "  - Do not change billing",
+    "constraints: []",
+    "acceptance_criteria:",
+    "  - id: ac-1",
+    "    description: README documents one usage example",
+    "    testable: true",
+    'frozen_at: "2026-11-06T00:00:00.000Z"',
+    "frozen_by: user",
+    "approval:",
+    "  approved_by: tester",
+    '  approved_at: "2026-11-06T00:00:00.000Z"',
+    "  method: explicit-flag",
+    "pivot_log: []",
+    "",
+  ].join("\n");
+
+  function parseOutputs(text: string): Record<string, string> {
+    const outputs: Record<string, string> = {};
+    for (const line of text.split("\n")) {
+      const at = line.indexOf("=");
+      if (at > 0) outputs[line.slice(0, at)] = line.slice(at + 1);
+    }
+    return outputs;
+  }
+
+  /** validate is skipped: these inputs are valid, and the point is run plus report. */
+  function runAndReport(
+    overrides: Record<string, string>,
+    contract: string | null,
+  ): { run: GateRun; report: StepResult; outputs: Record<string, string> } {
+    const harness = makeHarness({ paths: "README.md", ...overrides });
+    // The real CLI in place of the recorder the harness planted.
+    writeFileSync(harness.gateBin, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(CLI)} "$@"\n`, "utf8");
+    chmodSync(harness.gateBin, 0o755);
+    if (contract !== null) {
+      mkdirSync(join(harness.workspace, ".intent-guard"), { recursive: true });
+      writeFileSync(join(harness.workspace, ".intent-guard", "intent-contract.yaml"), contract, "utf8");
+    }
+    const run = runGate(harness, PUSH_EVENT);
+    const outputs = parseOutputs(run.outputs);
+    harness.context.stepOutputs.run = outputs;
+    const report = execScript(reportScript, {
+      cwd: cwdForStep("report", harness.context),
+      env: { ...ambientFor(harness, PUSH_EVENT), ...envForStep("report", harness.context) },
+    });
+    return { run, report, outputs };
+  }
+
+  const lastLine = (text: string): string => text.trimEnd().split("\n").pop() ?? "";
+
+  it("says skipped in text mode, with the CLI's own skip line still in the log", () => {
+    const { run, report, outputs } = runAndReport({ "require-frozen": "false" }, null);
+    expect(run.stdout).toContain("Intent Guard gate: skipped, no contract to check against");
+    expect(outputs.exit_code).toBe("0");
+    expect(outputs.skip_reason).not.toBe("");
+    expect(report.status).toBe(0);
+    expect(lastLine(report.stdout)).toMatch(/^intent-guard: skipped, nothing was checked/);
+    expect(report.stdout).not.toMatch(/gate ok/);
+  });
+
+  it("says skipped in json-output mode, naming the JSON result's own skipReason", () => {
+    const { run, report, outputs } = runAndReport(
+      { "require-frozen": "false", "json-output": "out/result.json" },
+      null,
+    );
+    const result = JSON.parse(readFileSync(join(run.harness.workspace, "out/result.json"), "utf8"));
+    expect(typeof result.skipReason).toBe("string");
+    expect(outputs.skip_reason).toBe(result.skipReason);
+    expect(report.status).toBe(0);
+    expect(lastLine(report.stdout)).toMatch(/^intent-guard: skipped, nothing was checked/);
+    expect(lastLine(report.stdout)).toContain(result.skipReason);
+    expect(report.stdout).not.toMatch(/gate ok/);
+  });
+
+  it("still says gate ok when a frozen contract was checked, in both modes", () => {
+    for (const overrides of [{}, { "json-output": "out/result.json" }]) {
+      for (const requireFrozen of ["true", "false"]) {
+        const { report, outputs } = runAndReport({ ...overrides, "require-frozen": requireFrozen }, FROZEN_CONTRACT);
+        expect([overrides, requireFrozen, outputs.exit_code, outputs.skip_reason]).toEqual([overrides, requireFrozen, "0", ""]);
+        expect(lastLine(report.stdout)).toBe("intent-guard: gate ok.");
+      }
+    }
+  });
+
+  it("still blocks a missing contract when require-frozen is on, and says nothing of a skip", () => {
+    const { report, outputs } = runAndReport({}, null);
+    expect(outputs.exit_code).toBe("1");
+    expect(outputs.skip_reason).toBe("");
+    expect(report.status).toBe(1);
+    expect(report.stdout).not.toMatch(/skipped/);
   });
 });

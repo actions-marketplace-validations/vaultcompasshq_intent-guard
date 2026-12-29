@@ -1,92 +1,80 @@
-# Intent Guard
+# intent-guard
 
-Intent Guard freezes an approved request as a contract, then checks later
-changes against it. What it reads is the set of paths a change touched: the
+intent-guard fails a commit or pull request that touches files outside the
+task you approved. You write the task down once ("Add CSV export. Do not touch
+billing."), freeze it as a contract, and the gate checks every later change
+against it: an edit to a protected path is blocked, and drift out of scope is
+reported against a threshold. It reads which files a change touched, not what changed inside them: the
 staged paths before a commit, or the paths a branch has changed since it
 forked, together with any free-text signals and the latest user message the
 caller chooses to pass in.
 
-<!-- guardrails-family: shared block, keep it identical in dep-guard, vault-guard, intent-guard and conductor -->
-The Vault & Compass guardrails are three gates over an AI-assisted coding
-session: [dep-guard](https://www.npmjs.com/package/@vaultcompass/dep-guard)
-checks what comes in (hallucinated package names, typosquats, tampered
-lockfile entries),
-[vault-guard](https://www.npmjs.com/package/@vaultcompass/vault-guard) checks
-what goes out (credentials about to be committed), and
-[intent-guard](https://www.npmjs.com/package/@vaultcompass/intent-guard)
-checks the change against what was approved (drift from a frozen intent
-contract, and change budgets). Each one installs, configures and runs on its
-own;
-[conductor](https://www.npmjs.com/package/@vaultcompass/conductor) is the
-optional umbrella that runs them from one policy file, one hook and one
-report.
-<!-- /guardrails-family -->
+See it run: [conductor-proof pull request
+11](https://github.com/vaultcompasshq/conductor-proof/pull/11) is an edit to a
+path the contract protects. An ordinary job passes it; the gate fails it.
 
-The package is **`@vaultcompass/intent-guard`**, and it installs as
-`npm install --save-dev @vaultcompass/intent-guard` (or
-`pnpm add -D @vaultcompass/intent-guard`). An unrelated package named
+The package is **`@vaultcompass/intent-guard`**. It installs globally with
+`npm install -g @vaultcompass/intent-guard`, as the Quickstart below does, or
+per project with `npm install --save-dev @vaultcompass/intent-guard` (or
+`pnpm add -D @vaultcompass/intent-guard`) and then runs as `npx intent-guard`. An unrelated package named
 `intentguard` also exists on npm; it is a different project and has nothing to
 do with this one, so install the scoped name.
-
-> **Renamed in 1.2.0.** This project shipped as **Conductor** through 1.1.0. The
-> npm packages are now `@vaultcompass/intent-guard`,
-> `@vaultcompass/intent-guard-core`, `@vaultcompass/intent-guard-schema`, and
-> `@vaultcompass/intent-guard-skill`; the binary is `intent-guard`, and the
-> per-command binaries are `intent-guard-check`, `intent-guard-report`, and so
-> on. The old binary names are gone in this release, so a pre-commit hook or
-> agent hook that still calls `conductor-check` needs updating: re-run
-> `intent-guard hook install`. See [the upgrade
-> notes](#upgrading-from-conductor-110).
-
-> **State directory renamed in 1.3.0.** Per-project state now lives in
-> `.intent-guard/`, not `.conductor/`. The old name belongs to a different
-> product in this family, which writes `.guardrails.yaml` and `.guardrails/`
-> into the same repositories, and two similarly named directories from two
-> tools is a trap. An existing `.conductor/` is read as-is with a notice, and
-> renamed to `.intent-guard/` on the first write. If both directories exist,
-> every command fails closed rather than guessing which one is current.
 
 Two kinds of finding come out of the gate. The first is drift: the change has
 moved outside what the contract put in scope, into something it put out of
 scope, or across a constraint the contract recorded. A constraint finding is
 advisory and leaves the exit code alone when its source is a prose rules file
-(`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, cursor rules); only a `user-stated`
+(`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, cursor rules, Continue rules, Kiro
+steering); only a `user-stated`
 constraint, or one added with `intent-guard correct --promote`, can block.
 The second is the change
 budget, an optional block on the contract that is evaluated from paths alone,
 offline and without a model: a path matching `protected_paths` is a hard
 block, and a path outside `allowed_paths`, a changed-file count over
-`max_files`, or an edit to a manifest or lockfile when
+`max_files`, or an edit to a [listed manifest or lockfile](docs/cli-reference.md#dependency-files) when
 `allow_new_dependencies` is false are soft blocks. A missing or unapproved
 contract fails too, because a gate with nothing to check against is not a
-gate that passed.
+gate that passed. A budget block does not appear on a contract by itself:
+`intent-guard extract --protected-path <glob>` (repeatable; the supported
+wildcards are `*`, `**` and `?` only, see
+[Glob syntax](docs/cli-reference.md#glob-syntax)) adds
+`protected_paths` to the draft, `intent-guard import-spec` can pull a full
+budget block from a fenced yaml block in a superpowers spec, and otherwise the
+drafted contract is hand-edited before `intent-guard freeze`. Both `extract`
+and `import-spec` print the paths an ask names as suggested `allowed_paths`
+globs; a suggestion is never written into the draft.
+
+For out_of_scope items, drift prefers path matches to file-name keywords:
+when a keyword inside a changed file's name ("sync" in `SyncStatus.tsx`) is
+the only evidence, the finding is reported as possible and not counted. Any
+other evidence (a directory, a path the item writes out, a word naming the
+file exactly, such as `Dockerfile` or `.env.local`) keeps the full strength.
+Constraints are never demoted. The hook and the Action pass no signals, so
+there a path is the only evidence. See
+[the drift rules](docs/cli-reference.md#unified-intent-guard).
 
 What it does not do is read the diff. It sees which files a change touched,
 never what changed inside them, so work that stays within the approved paths
 and does something the contract never sanctioned reads as clean. That is the
 real gap in this design. The `--signals` and `--message` flags soften it
 rather than close it: they are free text supplied by whatever is calling the
-gate, so they are only as honest as the caller. Intent Guard does not plan,
+gate, so they are only as honest as the caller. intent-guard does not plan,
 write code, or review it either. `intent-guard import-spec` imports Spec Kit,
-Kiro, and superpowers artifacts as a draft contract, and the contract itself
-is plain YAML any model can read. See [integrations/](./integrations).
+Kiro, and superpowers artifacts as a draft contract, reading only their
+labelled Scope, Out of scope, Non-goals, Requirements, Constraints and
+acceptance sections (a spec with none yields an empty draft and a warning),
+and the contract itself is plain YAML any model can read. See
+[integrations/](./integrations).
 
 ```
 User conversation
         |
-   Intent Guard layer    intent contract, drift guard, prompt coach
+   intent-guard layer    intent contract, drift guard
         |
    Coding assistants     planning, TDD, build, review
         |
    Shipped product
 ```
-
-## Status
-
-**Version:** `1.5.2`: stable CLI/API on npm (`@vaultcompass/intent-guard*`); see [docs/release/stability-policy.md](./docs/release/stability-policy.md)  
-**Repository:** https://github.com/vaultcompasshq/intent-guard (public, MIT)
-
-**Packages:** `packages/schema` · `packages/core` · `packages/skill` · `packages/cli`
 
 ## Start here
 
@@ -99,68 +87,41 @@ User conversation
 | [docs/release/stability-policy.md](./docs/release/stability-policy.md) | What a version number promises |
 | [AGENTS.md](./AGENTS.md) | Rules for agents working in this repository |
 
-## What Intent Guard is / isn't
+## How it compares
 
-| Is | Isn't |
-|----|-------|
-| Governance layer for AI coding sessions | A foundation model or fine-tune |
-| Intent Contract + drift detection | A full autonomous coding agent |
-| User prompt coaching | Replacement for planning, review, or CI |
-| Multi-model (Claude, Codex, Gemini) | Cursor-only or single-vendor lock-in |
+| Tool | What it does | How intent-guard differs |
+|------|--------------|--------------------------|
+| CODEOWNERS | Names who must review a change to a path. | It does not know what the task was, so it cannot say whether a path was in scope for this change. intent-guard checks the paths against the task you approved, and a CODEOWNERS entry for `.intent-guard/**` can protect the contract itself. |
+| Path-filtered required checks | Run a job when files matching a pattern change. | The patterns are fixed in the workflow and the same for every change. A contract is written per task and frozen. |
+| Spec Kit, Kiro | Help you write the spec. | They do not check later changes against it. `intent-guard import-spec` reads their output as a draft contract, and the gate enforces it at commit and on the pull request. |
 
-## Packages
-
-```
-intent-guard/
-├── packages/
-│   ├── schema/          # @vaultcompass/intent-guard-schema
-│   ├── core/            # @vaultcompass/intent-guard-core incl. history/index
-│   ├── skill/           # Superpowers skills + per-command CLIs
-│   ├── cli/             # unified intent-guard binary
-│   └── memory/          # separate package deferred; file memory lives in core
-├── integrations/
-│   ├── superpowers/     # skills + install script
-│   ├── git-hooks/       # pre-commit gate samples
-│   ├── hooks/           # shared lifecycle hook scripts
-│   ├── codex/           # Codex hooks.json sample
-│   ├── claude-code/     # Claude Code settings sample
-│   ├── github-actions/  # drift CI and optional vault-guard workflow samples
-│   ├── cursor/          # Cursor rule + git hook setup
-│   └── downstream-pipeline/  # design notes
-└── docs/
-```
-
-The enforcement gate (`intent-guard check`, or `intent-guard-check`) returns a non-zero exit code when no
-frozen contract exists or staged changes drift past a blocking threshold: the
-one place Intent Guard *enforces* rather than *suggests*. Install it with
-`intent-guard hook install` (add `--with-vault-guard` to pair secret scanning), or
-wire the sample hooks
-([pre-commit.sample](./integrations/git-hooks/pre-commit.sample),
-[vault-guard hook](./integrations/git-hooks/pre-commit-with-vault-guard.sample))
-or a CI step from a source checkout.
+It does not plan, write code or review it, and it does not read the diff, so
+it is a complement to those, not a replacement.
 
 ## Quickstart
 
 ### Install (npm)
 
 ```bash
-npx @vaultcompass/intent-guard@latest init --project .
-npx @vaultcompass/intent-guard@latest extract --project . --text "Add CSV export. Do not add new API endpoints."
-npx @vaultcompass/intent-guard@latest freeze --project . --approved-by "<you>"
-npx @vaultcompass/intent-guard@latest check --project . --staged
+npm install -g @vaultcompass/intent-guard
+
+intent-guard init --project .
+intent-guard extract --project . --text "Add CSV export. Do not add new API endpoints."
+intent-guard freeze --project . --approved-by "<you>"
+intent-guard check --project . --staged
 ```
 
 Install the pre-commit gate (and optionally pair [vault-guard](https://www.npmjs.com/package/@vaultcompass/vault-guard) secret scanning):
 
 ```bash
-npx @vaultcompass/intent-guard@latest hook install --project . --with-vault-guard
+intent-guard hook install --project . --with-vault-guard
 ```
 
 This writes a self-contained `.git/hooks/pre-commit`; drop `--with-vault-guard` for intent-only enforcement.
 
 ### AI session guardrails
 
-Intent Guard and vault-guard are independent gates for the same workflow:
+intent-guard and vault-guard are independent gates for the same workflow:
 
 | Gate | Tool | Blocks |
 |------|------|--------|
@@ -173,17 +134,35 @@ Use `intent-guard doctor` to verify setup, `intent-guard report --staged` for PR
 
 On CI, pass `--trust-base` as well as `--base`. The
 [GitHub Action](#github-action) below passes both for you and is the shape to
-reach for first; this is what it runs:
+reach for first. If you cannot use it (another CI system, or a workflow that
+must run the steps itself), this is the core of what it runs. It leaves out the
+Action's input checks, its npm version floor and its `npm audit signatures`
+step; [action.yml](./action.yml) is the full version.
 
 ```yaml
-- uses: actions/checkout@v4
+- uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
   with:
     fetch-depth: 0
-- run: |
-    npx intent-guard check --project . \
-      --base origin/${{ github.base_ref }} \
-      --trust-base origin/${{ github.base_ref }}
+# Install outside the checkout, at an exact version, with no install scripts,
+# so a .npmrc or a node_modules the pull request carries cannot choose which
+# program judges it. Never npx or pnpm dlx from inside the checkout.
+- name: Install intent-guard
+  working-directory: ${{ runner.temp }}
+  run: npm install -g --ignore-scripts --prefix "$RUNNER_TEMP/ig" @vaultcompass/intent-guard@1.13.1
+# The base branch name goes through env, never into the script text.
+- name: Check the pull request
+  working-directory: ${{ runner.temp }}
+  env:
+    BASE_REF: ${{ github.base_ref }}
+  run: |
+    "$RUNNER_TEMP/ig/bin/intent-guard" check --project "$GITHUB_WORKSPACE" \
+      --base "origin/$BASE_REF" \
+      --trust-base "origin/$BASE_REF"
 ```
+
+The binary is called by absolute path: a bare `intent-guard` is looked up on
+`PATH`, and a step that put the checkout's `node_modules/.bin` there first would
+hand the choice back to the head. The `bin/` layout is the Linux and macOS one.
 
 `--base` says which paths are judged. `--trust-base` says where the rules come
 from: the contract, the config and the contracts archive are read from the base
@@ -249,17 +228,19 @@ jobs:
   intent:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0        # required: the base branch has to be present
-      - uses: vaultcompasshq/intent-guard@v1.5.3
+      - uses: vaultcompasshq/intent-guard@59720db2dc96153999071599898e9c210a897def # v1.13.1
 ```
 
 No `version` input, because the default is the scanner this action tag shipped
-with. The action tag and the installed package are separate numbers.
-`vaultcompasshq/intent-guard@v1.5.3` installs `@vaultcompass/intent-guard@1.5.2`:
-1.5.3 moved the action and left the packages at 1.5.2. Read the tag as which
-workflow step you pinned, not as which package version gets installed.
+with. The action tag and the installed package can be separate numbers, as
+they were briefly at 1.5.3, an action-only tag that moved the workflow file
+without publishing new packages. `vaultcompasshq/intent-guard@v1.13.1` installs
+`@vaultcompass/intent-guard@1.13.1`: this release moved both together. Read the
+tag as which workflow step you pinned, and check the `version` input default
+below for which package version that tag actually installs.
 
 `fetch-depth: 0` is not optional on a pull request. Both `--base` and
 `--trust-base` resolve a branch the default shallow checkout does not fetch, and
@@ -291,12 +272,12 @@ binary rather than about the change. Run this on `ubuntu-latest` or
 
 | Input | Default | What it does |
 |-------|---------|--------------|
-| `version` | `1.5.2` | Exact version of `@vaultcompass/intent-guard` to install, matching `^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`. A dist-tag is refused: with one, the program judging a pull request is whichever the registry served that morning. So is anything npm would read as a path rather than a version, such as a value starting with `.` or ending in `.tgz`. |
+| `version` | `1.13.1` | Exact version of `@vaultcompass/intent-guard` to install: three dot-separated numbers with no leading zeros, nothing else (the exact pattern is in `action.yml`). A dist-tag is refused: with one, the program judging a pull request is whichever the registry served that morning. So is anything npm would read as a path rather than a version, such as a value starting with `.` or ending in `.tgz`. |
 | `project` | `.` | Project root, relative to the workspace. No `..`, no absolute path, no leading `-`. |
 | `base` | *(from the event)* | Ref the changed paths are measured against. On a `pull_request` event, `origin/$GITHUB_BASE_REF`. It decides which paths are judged, never where the rules are read from; the action warns on a run that has one and no trust base. |
 | `paths` | *(empty)* | Explicit comma-separated paths instead of, or as well as, `base`. One line: a newline in the value is refused rather than read as another separator. |
 | `trust-base` | *(from the event)* | Ref the contract, config and contracts archive are read from. An explicit value redirects pull-request mode; there is no value that turns it off, and `off` is refused. |
-| `require-frozen` | `true` | `false` lets a project with no frozen contract pass instead of blocking. |
+| `require-frozen` | `true` | `false` stops a missing or unfrozen contract from blocking. With no contract at all, the action reports that nothing was checked instead of blocking (`intent-guard: skipped, nothing was checked`) and exits 0; an unfrozen contract is still scored. |
 | `json-output` | *(empty)* | Write the JSON result to this path and expose it as the `result-file` output. Left empty, the verdict is plain text in the job log. Not under `.github/`, which holds the files that decide how this gate runs. |
 
 Outputs are `exit-code` (intent-guard's own: 0 pass, 1 blocked, 2 could not run)
@@ -307,15 +288,15 @@ verdict nobody produced.
 
 `exit-code` has a fourth value: **empty**, when the run step never reached its
 output lines, which is what a rejected input or a failed install looks like from
-outside. The job still fails -- the report step reads an empty code as
-could-not-run and exits 2 -- but a workflow that branches on this output should
+outside. The job still fails (the report step reads an empty code as
+could-not-run and exits 2), but a workflow that branches on this output should
 treat empty as could-not-run too, rather than as a pass it did not get.
 
 Off a `pull_request` event there is no ref to decide `base` from, so set `base`
 or `paths` yourself. The action refuses a run that names neither rather than
 running the gate on an empty path set, which would pass every time.
 
-**There is no SARIF and nothing is uploaded to code scanning.** Intent Guard
+**There is no SARIF and nothing is uploaded to code scanning.** intent-guard
 reports one verdict about a change set rather than per-file findings with line
 numbers, so there is nothing for the security tab to show that the job's own
 pass or fail does not already say. The verdict and its reasons are in the job
@@ -323,8 +304,9 @@ log, under the run step; `json-output` is there for a workflow that wants to
 post them somewhere itself.
 
 To run this gate alongside dep-guard and vault-guard in a single job, use
-[the Conductor action](https://github.com/vaultcompasshq/conductor) instead,
-which installs and runs all three.
+[the conductor action](https://github.com/vaultcompasshq/conductor) instead,
+which installs and runs all three, and can also run gitleaks and
+osv-scanner beside them from your own install step.
 
 ### Develop from source
 
@@ -342,14 +324,87 @@ pnpm intent-guard -- report --project . --staged
 pnpm intent-guard -- rules audit --project .
 ```
 
+## Status
+
+**Version:** `1.13.1`: stable CLI/API on npm (`@vaultcompass/intent-guard*`); see [docs/release/stability-policy.md](./docs/release/stability-policy.md)  
+**Repository:** https://github.com/vaultcompasshq/intent-guard (public, MIT)
+
+**Packages:** `packages/schema` · `packages/core` · `packages/skill` · `packages/cli`
+
+## Packages
+
+```
+intent-guard/
+├── packages/
+│   ├── schema/          # @vaultcompass/intent-guard-schema
+│   ├── core/            # @vaultcompass/intent-guard-core incl. history/index
+│   ├── skill/           # Superpowers skills + per-command CLIs
+│   └── cli/             # unified intent-guard binary
+├── integrations/
+│   ├── superpowers/     # skills + install script
+│   ├── git-hooks/       # pre-commit gate samples
+│   ├── hooks/           # shared lifecycle hook scripts
+│   ├── codex/           # Codex hooks.json sample
+│   ├── claude-code/     # Claude Code settings sample
+│   ├── github-actions/  # drift CI and optional vault-guard workflow samples
+│   ├── cursor/          # Cursor rule + git hook setup
+│   └── downstream-pipeline/  # design notes
+└── docs/
+```
+
+The enforcement gate (`intent-guard check`, or `intent-guard-check`) returns a non-zero exit code when no
+frozen contract exists or staged changes drift past a blocking threshold: the
+one place intent-guard *enforces* rather than *suggests*. Install it with
+`intent-guard hook install` (add `--with-vault-guard` to pair secret scanning), or
+wire the sample hooks
+([pre-commit.sample](./integrations/git-hooks/pre-commit.sample),
+[vault-guard hook](./integrations/git-hooks/pre-commit-with-vault-guard.sample))
+or a CI step from a source checkout.
+
+The agent lifecycle hooks in [integrations/hooks/](./integrations/hooks) need
+`intent-guard-check` 1.8.1 or newer on `PATH` (confirm with
+`intent-guard-check --version`). That binary belongs to
+`@vaultcompass/intent-guard-skill`: a global `npm install -g
+@vaultcompass/intent-guard` links only `intent-guard`, so install
+`@vaultcompass/intent-guard-skill` globally too at the same version. The hook does not check the gate's version,
+and with an older gate its result is not valid, because it leaves committed
+and staged changes to the gate's own listing and an older gate lists fewer
+kinds of change. On git 2.31 or newer, replace refs are disabled for every git
+call the hook and the CLI make; on an older git only the environment variable
+applies, which repository configuration can override, so git 2.31 or newer is
+required for that protection. See the [hook README](./integrations/hooks/README.md).
+
+## Part of the Vault & Compass guardrails
+
+<!-- guardrails-family: shared block, keep it identical in dep-guard, vault-guard, intent-guard and conductor -->
+The Vault & Compass guardrails are three gates over an AI-assisted coding
+session, plus an optional umbrella: [dep-guard](https://www.npmjs.com/package/@vaultcompass/dep-guard)
+checks what comes in (hallucinated package names, typosquats, tampered
+lockfile entries),
+[vault-guard](https://www.npmjs.com/package/@vaultcompass/vault-guard) checks
+what goes out (credentials about to be committed), and
+[intent-guard](https://www.npmjs.com/package/@vaultcompass/intent-guard)
+checks the change against what was approved (drift from a frozen intent
+contract, and change budgets). Each one installs, configures and runs on its
+own;
+[conductor](https://www.npmjs.com/package/@vaultcompass/conductor) is the
+optional umbrella that runs them from one policy file, one hook and one
+report, beside two scanners you install yourself:
+[gitleaks](https://github.com/gitleaks/gitleaks) for secrets anywhere in git
+history and [osv-scanner](https://github.com/google/osv-scanner) for known
+vulnerabilities. conductor scans nothing itself and installs nothing that
+is not its own.
+<!-- /guardrails-family -->
+
 ## Development
 
 ```bash
 pnpm install
-pnpm test      # 523 tests (builds first, then schema + core + skill + cli + examples/integrations)
+pnpm test      # builds first, then schema + core + skill + cli + examples/integrations
 pnpm dogfood:cursor-hooks   # Cursor rule + hook install pass/fail fixture
 pnpm dogfood:claude-hooks   # Claude Code SessionStart/Stop lifecycle fixture
 pnpm build
+pnpm dogfood:local --compare   # built CLI against a recorded corpus of real path sets
 pnpm release:smoke
 pnpm validate:public-repos
 pnpm intent-guard:install-skills   # copy skills to ~/.cursor/skills
@@ -382,7 +437,7 @@ pnpm intent-guard -- resume  --project .                    # brief + recent his
 
 Full flags: [docs/cli-reference.md](./docs/cli-reference.md).
 The gate
-(`intent-guard check`, or `intent-guard-check`) is the one place Intent Guard
+(`intent-guard check`, or `intent-guard-check`) is the one place intent-guard
 *enforces* rather than *suggests*:
 wire it via [integrations/git-hooks/pre-commit.sample](./integrations/git-hooks/pre-commit.sample)
 locally, and the [GitHub Action](#github-action) on CI
@@ -390,9 +445,30 @@ locally, and the [GitHub Action](#github-action) on CI
 steps out yourself).
 Use [pre-commit-with-vault-guard.sample](./integrations/git-hooks/pre-commit-with-vault-guard.sample)
 or [conductor-vault-guard-ci.yml.sample](./integrations/github-actions/conductor-vault-guard-ci.yml.sample)
-when you want a separate secret-scanning gate beside Intent Guard.
+when you want a separate secret-scanning gate beside intent-guard.
 
 ## Upgrading from Conductor 1.1.0
+
+**Renamed in 1.2.0.** This project shipped as **Conductor** through 1.1.0. The
+npm packages are now `@vaultcompass/intent-guard`,
+`@vaultcompass/intent-guard-core`, `@vaultcompass/intent-guard-schema`, and
+`@vaultcompass/intent-guard-skill`; the binary is `intent-guard`, and the
+per-command binaries are `intent-guard-check`, `intent-guard-report`, and so
+on. The old binary names are gone in this release, so a pre-commit hook or
+agent hook that still calls `conductor-check` needs updating: re-run
+`intent-guard hook install`.
+
+**State directory renamed in 1.3.0.** Per-project state now lives in
+`.intent-guard/`, not `.conductor/`. The old name belongs to a different
+product in this family, which writes `.guardrails.yaml` and `.guardrails/`
+into the same repositories, and two similarly named directories from two
+tools is a trap. An existing `.conductor/` is read as-is with a notice, and
+renamed to `.intent-guard/` on the first write. If both directories exist,
+every command fails closed rather than guessing which one is current. Use
+`@vaultcompass/conductor` 0.2.3 or later alongside it: 0.2.2 reads the old
+path, and the intent gate goes quiet instead of failing.
+
+The steps:
 
 1. Replace the dependency: `npm uninstall @vaultcompass/conductor-cli` then
    `npm install -D @vaultcompass/intent-guard`. Same for `-core`, `-schema`, and
@@ -442,23 +518,18 @@ Anything reading the frozen contract by path (a CI step, another tool) should
 read `.intent-guard/intent-contract.yaml`. The pre-1.3.0 path was
 `.conductor/intent-contract.yaml`.
 
-> **Upgrade `@vaultcompass/conductor` alongside this.** The published umbrella
-> `@vaultcompass/conductor` 0.2.2 reads the frozen contract from
-> `.conductor/intent-contract.yaml`, so after migration it stops finding one,
-> falls back to spec discovery, and then to a no-contract advisory that passes.
-> The intent gate goes quiet instead of failing, which means an upgrade here
-> silently downgrades it there and nothing in either tool's output says so.
-> `@vaultcompass/conductor` 0.2.3 reads `.intent-guard/intent-contract.yaml`
-> first and `.conductor/intent-contract.yaml` second, so it works either side
-> of the migration. Upgrade it in the same change, or check that the umbrella
-> still reports the intent gate as running.
+## The old package name
+
+This project was formerly published as `@vaultcompass/conductor-cli`. If you
+still depend on the old package name, see [Upgrading from Conductor
+1.1.0](#upgrading-from-conductor-110).
 
 ## Origin
 
-Intent Guard grew out of repeated intent-drift failures in AI-assisted development workflows: vague prompts expanded scope, long sessions lost the original request, and reviews caught implementation quality more reliably than direction.
+intent-guard grew out of repeated intent-drift failures in AI-assisted development workflows: vague prompts expanded scope, long sessions lost the original request, and reviews caught implementation quality more reliably than direction.
 
 Adopter feedback is a row in [FINDINGS.md](FINDINGS.md). How to change this repository is in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
-MIT, see [LICENSE](./LICENSE)
+MIT, see [LICENSE](./LICENSE). Built by [Vault & Compass](https://vaultcompass.io).

@@ -38,7 +38,7 @@ inputs:
       narrowest one that names a release. Run a candidate through the CLI
       directly.
     required: false
-    default: 1.5.2
+    default: 1.13.1
   project:
     description: |
       Path to the Intent Guard project root, relative to the workspace root.
@@ -63,8 +63,8 @@ inputs:
       event the action passes `origin/$GITHUB_BASE_REF`. On any other event
       there is nothing to decide it, so `base` or `paths` has to be set and the
       action refuses the run otherwise. That refusal is deliberate: the gate
-      fails closed on an empty path set, so a push run with no paths would pass
-      every time, for the wrong reason.
+      PASSES on an empty path set (there is nothing to judge), so a push run
+      with no paths would pass every time, for the wrong reason.
 
       Setting this does NOT give the run a trust base. It decides which paths
       are judged, never where the rules are read from, and the action warns when
@@ -112,11 +112,11 @@ inputs:
     default: ''
   require-frozen:
     description: |
-      Set to `false` to let a project without a frozen contract pass instead of
-      blocking. Closed enum: `true` or `false`. The default is `true`, which is
-      the enforcing shape: no frozen contract means nothing has been approved,
-      and passing that is how a repository ends up with a gate that never
-      blocks anything.
+      Set to `false` so a missing contract is reported as nothing checked (exit
+      0) instead of blocking. Closed enum: `true` or `false`. The default is
+      `true`, the enforcing shape: no frozen contract means nothing has been
+      approved, and passing that is how a repository ends up with a gate that
+      never blocks anything.
     required: false
     default: 'true'
   json-output:
@@ -157,7 +157,7 @@ runs:
     # present for both --base and --trust-base to resolve.
 
     - name: Setup Node.js
-      uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
       with:
         node-version: '22'
 
@@ -218,19 +218,19 @@ runs:
         # workflow file from the HEAD, so the `version:` input is written by
         # the pull request being judged. The shape check above proves the
         # input names a version and says nothing about WHICH one: every
-        # published version clears it, and ten are published, 1.0.10 through
-        # 1.5.2, so nine of them sit below the tag this action ships and are
-        # already refused by it, but only by coincidence -- nothing before
-        # this block made that a rule.
+        # published version clears it, from 1.2.0 up to the tag this action
+        # ships (1.2.0 is the first release under this package name). The ones
+        # below that tag were refused by it only by coincidence -- nothing
+        # before this block made that a rule.
         #
-        # The day a 1.6.0 gate ships with new checks, a pull request could pin
-        # back to 1.5.2, which is well-formed and today's default, and be
+        # The day a 1.14.0 gate ships with new checks, a pull request could pin
+        # back to 1.13.1, which is well-formed and today's default, and be
         # judged by the older rule set it chose for itself.
         #
         # This is the same class of hole as `trust-base: off`, refused by name
         # a few checks above for exactly this reason. The difference is what a
         # reviewer sees: deleting a security step reads as deleting a security
-        # step, while `version: 1.5.2` reads as ordinary version management.
+        # step, while `version: 1.8.1` reads as ordinary version management.
         #
         # FORWARD STAYS ALLOWED, ON AN ASSUMPTION THIS RULE DOES NOT ENFORCE.
         # The rule assumes a newer gate is at least as strict as the one this
@@ -243,7 +243,7 @@ runs:
         #
         # COMPARED AGAINST A HARDCODED CONSTANT, never against anything
         # derived from an input. `inputs.version` looks identical whether the
-        # consumer wrote 1.5.2 or the default supplied it, so the step cannot
+        # consumer wrote 1.13.1 or the default supplied it, so the step cannot
         # tell a pin from a default and the constant is the only source of
         # truth. It is safe to trust because action.yml comes from the ref the
         # consumer's workflow names, not from the pull request's tree.
@@ -255,8 +255,8 @@ runs:
         # protects nothing there. Self-testing workflows inside this
         # repository are the usual reason to reference it that way.
         IG_TAG_SCANNER_MAJOR=1
-        IG_TAG_SCANNER_MINOR=5
-        IG_TAG_SCANNER_PATCH=2
+        IG_TAG_SCANNER_MINOR=13
+        IG_TAG_SCANNER_PATCH=1
         IG_TAG_SCANNER="${IG_TAG_SCANNER_MAJOR}.${IG_TAG_SCANNER_MINOR}.${IG_TAG_SCANNER_PATCH}"
 
         # GITHUB_BASE_REF being non-empty IS the pull-request test, and it is
@@ -367,7 +367,28 @@ runs:
           # decide how this gate runs and who is allowed to change it. A
           # result written there is one upload, commit or artifact step away
           # from landing inside the path a reviewer is protecting.
-          if [[ "${IG_JSON_OUTPUT}" == ".github" || "${IG_JSON_OUTPUT}" == ".github/"* ]]; then
+          #
+          # Compared on the first real segment, not on the spelling: `./`
+          # segments and doubled slashes are dropped first, and the comparison
+          # ignores case, because `./.github/x` and `.GITHUB/x` name the same
+          # directory (the second on a case-insensitive filesystem). `..` is
+          # already refused above. Lower-cased with tr, not ${,,}, which the
+          # bash 3.2 on macOS runners does not have. The run step separately
+          # refuses a symlink anywhere on the way, which a spelling cannot show.
+          first_segment=""
+          IFS='/' read -r -a json_output_segments <<< "${IG_JSON_OUTPUT}"
+          for segment in "${json_output_segments[@]}"; do
+            if [[ -n "${segment}" && "${segment}" != "." ]]; then
+              first_segment="${segment}"
+              break
+            fi
+          done
+          # Trailing dots and spaces come off too: Windows drops them from a
+          # path segment, so `.github.` names `.github` on a Windows runner.
+          while [[ "${first_segment}" == *. || "${first_segment}" == *" " ]]; do
+            first_segment="${first_segment%?}"
+          done
+          if [[ "$(printf '%s' "${first_segment}" | tr '[:upper:]' '[:lower:]')" == ".github" ]]; then
             printf '::error::intent-guard: `json-output` must not write under .github/: %q\n' "${IG_JSON_OUTPUT}"
             printf '::error::That directory holds the workflow file and the CODEOWNERS entry that decide how this gate runs. Write the result somewhere else and read it from there.\n'
             exit 1
@@ -428,7 +449,7 @@ runs:
         fi
 
         # Off a pull request there is no ref for the action to fall back to,
-        # and the gate fails closed on an empty path set: a run that named
+        # and the gate passes on an empty path set: a run that named
         # neither would hand intent-guard nothing to judge, and nothing to
         # judge passes. Refused here rather than left to look like a clean
         # run. GITHUB_BASE_REF is the variable the run step actually falls
@@ -436,7 +457,7 @@ runs:
         # outside a pull request rather than leaving it unset.
         if [[ -z "${IG_BASE}" && -z "${IG_PATHS}" && -z "${GITHUB_BASE_REF:-}" ]]; then
           printf '::error::intent-guard: this run is not a pull_request event, so the action has no base ref to fall back to. Set the `base` input to a git ref, or the `paths` input to the paths to judge.\n'
-          printf '::error::The gate fails closed on an empty path set, so there is no safe default here: a run with no paths would pass every time.\n'
+          printf '::error::The gate passes on an empty path set, so there is no safe default here: a run with no paths would pass every time.\n'
           exit 1
         fi
 
@@ -621,6 +642,10 @@ runs:
         IG_TRUST_BASE: ${{ inputs.trust-base }}
         IG_REQUIRE_FROZEN: ${{ inputs.require-frozen }}
         IG_JSON_OUTPUT: ${{ inputs.json-output }}
+        # Where text mode keeps a copy of the gate's stdout, so this step can
+        # tell a run that checked nothing from one that passed. In the runner
+        # temp, never in the checkout.
+        IG_STDOUT_COPY: ${{ runner.temp }}/intent-guard-action-stdout.txt
         # The pull-request test, taken from the EVENT PAYLOAD rather than from
         # whatever environment the job happens to hand this step. Same
         # spelling as the validate step above, which reads the same value for
@@ -704,6 +729,25 @@ runs:
 
         if [[ -n "${IG_JSON_OUTPUT}" ]]; then
           OUT="${ROOT}/${IG_JSON_OUTPUT}"
+          # The workspace is the head's checkout, so a link the pull request
+          # committed (`out -> .github`, or the target file itself pointing at
+          # a workflow) would carry this write, or the mkdir below, somewhere
+          # the validate step's check on the spelling never saw. Every prefix
+          # that already exists is checked before mkdir -p can follow one, and
+          # then the target itself.
+          json_output_prefix="${ROOT}"
+          IFS='/' read -r -a json_output_segments <<< "${IG_JSON_OUTPUT}"
+          for segment in "${json_output_segments[@]}"; do
+            if [[ -z "${segment}" || "${segment}" == "." ]]; then
+              continue
+            fi
+            json_output_prefix="${json_output_prefix}/${segment}"
+            if [[ -L "${json_output_prefix}" ]]; then
+              printf '::error::intent-guard: `json-output` passes through a symlink in the checkout: %q\n' "${IG_JSON_OUTPUT}"
+              printf '::error::A link the pull request carries could point the result into .github/ or over another file. Write the result to a path with no symlink on it.\n'
+              exit 1
+            fi
+          done
           mkdir -p "$(dirname "${OUT}")"
           ARGS+=(--json)
         fi
@@ -714,14 +758,16 @@ runs:
         # take them out of it. In JSON mode the JSON is the whole of stdout,
         # so this redirects rather than tees: a tee of a text banner into a
         # JSON file is how a sibling action in this family broke its own
-        # output.
+        # output. Text mode tees stdout into a copy in the runner temp, so the
+        # skip check below can read it; the log still gets every line.
         set +e
         if [[ -n "${OUT}" ]]; then
           "${IG_BIN}" "${ARGS[@]}" > "${OUT}"
+          CHECK_STATUS=$?
         else
-          "${IG_BIN}" "${ARGS[@]}"
+          "${IG_BIN}" "${ARGS[@]}" | tee "${IG_STDOUT_COPY}"
+          CHECK_STATUS=${PIPESTATUS[0]}
         fi
-        CHECK_STATUS=$?
         set -e
 
         # Published only when there is something in it. A gate that exited
@@ -737,8 +783,26 @@ runs:
           fi
         fi
 
+        # A pass that checked nothing. Exit 0 with a skipReason is how
+        # intent-guard says it found no contract to check against (require-
+        # frozen off); the report step must never call that "gate ok". In JSON
+        # mode the reason is read from the result; in text mode the CLI prints
+        # a fixed skip line exactly when the result carries one. node is the
+        # same interpreter the installed binary's shim already runs under. A
+        # line break in the reason is flattened, so it cannot start another
+        # output line.
+        SKIP_REASON=""
+        if [[ "${CHECK_STATUS}" -eq 0 ]]; then
+          if [[ -n "${RESULT_FILE}" ]]; then
+            SKIP_REASON="$(node -e 'let r; try { r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); } catch { process.exit(0); } if (r && typeof r.skipReason === "string") process.stdout.write(r.skipReason.replace(/[\r\n]+/g, " "));' "${RESULT_FILE}")" || SKIP_REASON=""
+          elif [[ -z "${OUT}" ]] && grep -Fxq 'Intent Guard gate: skipped, no contract to check against' "${IG_STDOUT_COPY}" 2>/dev/null; then
+            SKIP_REASON="no contract to check against"
+          fi
+        fi
+
         echo "exit_code=${CHECK_STATUS}" >> "${GITHUB_OUTPUT}"
         echo "result_file=${RESULT_FILE}" >> "${GITHUB_OUTPUT}"
+        echo "skip_reason=${SKIP_REASON}" >> "${GITHUB_OUTPUT}"
 
         # Deliberately exits 0 here, whatever intent-guard said. The real
         # exit code is re-raised in the last step, which runs with always() so
@@ -762,6 +826,7 @@ runs:
       env:
         IG_EXIT_CODE: ${{ steps.run.outputs.exit_code }}
         IG_RESULT_FILE: ${{ steps.run.outputs.result_file }}
+        IG_SKIP_REASON: ${{ steps.run.outputs.skip_reason }}
       run: |
         set -uo pipefail
 
@@ -788,6 +853,14 @@ runs:
 
         case "${IG_EXIT_CODE}" in
           0)
+            # Exit 0 is also what a run that checked nothing returns, so the
+            # skip reason is read first: "gate ok" on such a run claims a
+            # check that never happened. Still exit 0, because a skip is not a
+            # failure.
+            if [[ -n "${IG_SKIP_REASON}" ]]; then
+              printf 'intent-guard: skipped, nothing was checked. Reason: %s\n' "${IG_SKIP_REASON}"
+              exit 0
+            fi
             echo "intent-guard: gate ok."
             exit 0
             ;;

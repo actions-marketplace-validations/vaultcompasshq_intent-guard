@@ -66,7 +66,107 @@ Only `strong` findings increment the scope-creep or constraint score;
 thresholds live on `drift.thresholds` in `.intent-guard/config.yaml`. A
 `strong` constraint match is capped at advisory instead, with no score
 increment, when the constraint's `source` is a prose rules file (`CLAUDE.md`,
-`AGENTS.md`, `GEMINI.md`, cursor rules). See `intent-guard check` below.
+`AGENTS.md`, `GEMINI.md`, cursor rules, Continue rules, Kiro steering). The
+capped finding carries `advisory: true` on `finding_details`. See
+`intent-guard check` below.
+
+**An out_of_scope match whose only evidence is a file-name keyword is not
+counted.** A rule "Do not change sync" and a changed
+`src/components/SyncStatus.tsx` share only `sync`, from the file name, so the
+finding is recorded as `partial` with "(file name only, not counted)" in its
+message and scores 0. The demotion fires only when the file name is the
+sole evidence. Any other evidence and the full strength counts, the name
+tokens included: a directory segment (`src/middleware/auth.ts` against
+"Never touch the auth middleware" is strong), a path-category token
+(`package.json` is a manifest), a slash fragment the item writes out, a word
+of the item that names the file under the closed file-name rule below, or a
+match in `--signals`. The pre-commit hook (`check --staged`) and the GitHub
+Action pass no `--signals`, so in those runs a changed path is the only
+evidence there is.
+
+**Constraints are never demoted.** A constraint's match keeps the strength
+it had in 1.9.0, file name included: "Never modify billing" against
+`src/billing.ts` and "Never edit the lockfile" against `pnpm-lock.yaml`
+block.
+
+**The closed file-name rule.** This is the rule an author can rely on to
+guard a file by name. The item is read as written, with markdown backslash
+escapes undone (`payment\_methods` is `payment_methods`; a backslash before
+a letter stays a Windows path), with HTML tags removed, and with emphasis
+that spans several words removed (`**Never touch the Dockerfile.**`). Each
+word of each reading is then reduced in every way, and every form reached
+is compared: backslashes read as slashes; a markdown link word gives both
+its text and its target; a leading `./`, `../` or lone `/`, and a trailing
+footnote or reference marker (`[^1]`, `[1]`) are removed; a `*.ext` glob
+wrapped in emphasis stars (`*.pem*`) gives the bare glob; one layer of
+paired emphasis is removed; and every Unicode punctuation, symbol or format
+character is trimmed from both ends, except `_`, `/`, `\`, a leading `.`
+or `~`, and the star of a `*.ext` glob (a star with a `.` right after it);
+stars inside a word (`**Docker**file`) are removed as well. So curly
+quotes, guillemets, CJK corner brackets, `$`, `@`, `#`, a zero-width space
+and the sentence marks of any script are trimmed without being listed
+anywhere, and `'*.pem'.`, `(*.pem).` or a backticked `*.pem` still names
+`server.pem`. ``Never touch `Dockerfile`.``,
+`Never touch **Dockerfile**`, `Do not edit "Makefile".` in curly quotes,
+`Never modify **payment**_methods`, `Do not modify payment\_methods.`,
+`Do not edit <code>Makefile</code>.`, `*Do not edit CHANGELOG.md.*`,
+`Never touch ./Dockerfile`, `Never touch .\Dockerfile`,
+`Never touch {Dockerfile}`, `Do not edit the [changelog](CHANGELOG.md).`,
+`Never edit [CHANGELOG.md][1]` and `Never edit Dockerfile[^1]` each name
+the file. `__x__` is both a Python dunder and markdown bold, so both
+readings count: `__init__.py` names `__init__.py` and `init.py`, and
+`__Makefile__` names `Makefile`. A home-directory path (`~/Dockerfile`)
+names nothing in the repository. The word names a changed file when one of
+its forms is, case-sensitively:
+
+- exactly the file's basename: `.env.local`, `.env.production`,
+  `CODEOWNERS`, `Dockerfile`, `Makefile`, `LICENSE`, `id_rsa`,
+  `schema.prisma`;
+- exactly the basename without its final extension: `CHANGELOG` names
+  `CHANGELOG.md`, `.env` names `.env.local`, `secrets` names
+  `secrets.json`;
+- a `*.ext` word whose extension ends the basename: `*.pem` names
+  `server.pem`.
+
+A slash path written in the item (`src/Dockerfile`, `src\Dockerfile`,
+`config/.env.local.` at the end of a sentence, without the full stop)
+matches as consecutive whole
+path segments, separately from this rule.
+
+Such a word makes the match a path match, so it is never demoted. Nothing
+else about a file name is: a word found inside a longer name (`sync` in
+`SyncStatus.tsx`) is not. A `protected_paths` budget is the firmer guard.
+
+Under that rule is a safety net: when a changed file's whole basename,
+extension included, appears in the item as a name of its own, ignoring
+case, format characters and markdown escapes, the match is not demoted
+either. "Never touch the dockerfile" against `Dockerfile` and "Do not edit
+codeowners" against `.github/CODEOWNERS` block, as they did in 1.9.0. A
+basename without its extension is never matched this way ("Do not touch
+billing" against `src/Billing.tsx` stays a pass), nor is a name behind a
+path separator (`~/Dockerfile`, `infra/Dockerfile`). The net only stops
+the demotion of a match the tokens already made, so it never blocks a
+change 1.9.0 passed.
+
+**Matchers are built from what a rule prohibits.** Leading negation markers
+(No, Do not, Don't, Never, Must not, Should not, SHALL NOT, Cannot, Won't,
+Avoid and their variants, stacked or not) are stripped before tokens are
+taken, so "Don't modify billing" matches on `modify` and `billing`, not on
+`don`. Only paired emphasis markers (`**x**`, `_x_`) and backticks are
+removed; an underscore inside an identifier (`payment_methods`, `id_rsa`)
+stays. The rule text itself is kept as written, in the contract and in the
+finding.
+
+**The ask never cancels a rule.** in_scope tokens are subtracted from each
+item before matching, as before. The ask itself subtracts nothing: a token
+of `original_ask` is subtracted only when no out_of_scope item or
+constraint uses it, and every token drift scores a rule on is one that rule
+uses, so no ask token can ever remove one (the proof is in
+docs/INVARIANTS.md). So "Add a theme toggle. Keep the change small and never
+touch billing." still blocks `src/billing/invoice.ts`. A bug description
+that extraction reads as a prohibition ("never updated by sync") is not
+cancelled either; delete it from the draft. To narrow a rule with agreed
+scope, put the scope in `in_scope`.
 
 A long prose rule cannot be matched lexically by a path: a 1-in-8 overlap
 is none by design. Secrets and `.env` files are vault-guard's job, not a
@@ -87,10 +187,65 @@ separate (`intent-guard-freeze`).
 |------|---------|
 | `--project <root>` | target project (default `.`) |
 | `--text "<ask>"` | the user's ask (required) |
+| `--protected-path <glob>` | append a glob to `budget.protected_paths` (repeatable; syntax under [Glob syntax](#glob-syntax)) |
 | `--dry-run` | print the draft JSON, write nothing |
+| `--verbose` | on stderr, name each near-duplicate rule that a kept rule replaced |
+
+Each `--protected-path` value must be a relative glob as git would print the
+path: no leading slash, no backslash, no `..` segment, no `.` segment other
+than a leading `./`, no surrounding whitespace, and it may not start with `-`
+(so a following flag cannot be swallowed as the value). Only the wildcards
+listed under [Glob syntax](#glob-syntax) are supported; a value with a brace
+group or a character class is rejected here rather than frozen into a
+contract where it would match nothing. Without `--protected-path`, the draft carries no
+`budget` block at all -- a budget is otherwise authored by hand or produced by
+`intent-guard import-spec` from a fenced yaml block in a superpowers spec (see
+[Change budget](#change-budget)).
 
 JSON: `valid`, `written_path`, `frozen` (always false), `next_step`,
-`prompt_score`, `needs_coaching`, `coaching`, `contract_yaml`.
+`replaced`, `suggested_allowed_paths`, `prompt_score`, `needs_coaching`,
+`coaching`, `contract_yaml`.
+
+`original_ask` is the whole ask, whitespace folded. An ask longer than 500
+characters (the schema's limit) keeps as many whole sentences as fit and
+ends with ` ...`; only a first sentence that alone is too long is cut, at a
+word boundary.
+
+**Near-duplicate rules are merged.** Two rules merge when they are identical
+once case, whitespace, punctuation and the leading negation marker are
+folded ("Never touch billing." and "Do NOT touch billing"), or when one is a
+prefix or a word-bounded part of the other and both carry the same drift
+tokens ("PDF export" and "Do not add any PDF export"). The longer one is
+kept, in the place of the one that came first. Constraints merge only with
+the same polarity, so "Use the shared logger" and "Never use the shared
+logger" both stay, and the kept constraint carries the higher priority. A
+superset with words of its own is not a duplicate: "Do not touch billing"
+stays beside "Do not touch billing (Stripe or Braintree) code", because
+folding it in would lower drift coverage on a billing path from 0.5 to 0.25.
+Every merge is listed in `replaced` (`kept`, `replaced`), and `--verbose`
+prints each as `replaced: "<rule>" (kept "<rule>")`.
+
+**Rules are read from whole paragraphs and list items.** In `AGENTS.md`,
+`CLAUDE.md`, `GEMINI.md` and cursor rules, a hard line break inside a
+paragraph is a space; a blank line, a heading, a list marker, a fence, a
+table or a blockquote ends the unit, and each unit is judged once. A unit
+longer than 300 characters (the schema's rule limit) is judged one whole
+sentence at a time; an abbreviation such as "e.g.", "i.e." or "etc." ends no
+sentence. A rule is never a fragment of a sentence. A line ending in a colon
+that introduces a list ("You must follow these rules:") is not a rule; its
+items are. YAML front matter is skipped.
+
+**Path budget suggestions.** A token in the ask that looks like a path is
+printed as a suggested `budget.allowed_paths` glob, on stderr as
+`suggestion: budget.allowed_paths could be ... (not written; ...)` and in
+`suggested_allowed_paths`. It is never written into the draft: add the ones
+you want to the draft's budget before `freeze`. A token qualifies when it
+contains a slash and ends in one, ends in a known extension, or starts with
+a top-level directory of the project (`src/parser/` becomes `src/parser/**`);
+when it has a known extension alone (`README.md`); or when it is exactly the
+name of a top-level directory (`packages` becomes `packages/**`). A URL,
+`read/write`, and anything the budget matcher could never match (a leading
+`/`, a `..` segment, a brace) are not suggested.
 
 ## intent-guard import-spec / intent-guard-import-spec
 
@@ -109,13 +264,131 @@ spec system: review the draft, edit if needed, then run `intent-guard freeze`.
 | `--spec <path>` | superpowers: the design spec markdown file |
 | `--plan <path>` | superpowers: the plan markdown file |
 | `--dry-run` | print the draft JSON, write nothing |
+| `--verbose` | on stderr, name each near-duplicate item that a kept item replaced |
 
 Discovery checks Spec Kit-style `specs/<feature>/spec.md`, `plan.md`,
 `tasks.md` and `.specify/specs/<feature>/...`; Kiro-style
 `.kiro/specs/<feature>/requirements.md` or `bugfix.md`, `design.md`, and
 `tasks.md`; then superpowers-style `docs/superpowers/`. JSON includes `format`,
-`spec_dir`, `imported_files`, `written_path`, `frozen: false`, `next_step`, and
-`contract_yaml`.
+`spec_dir`, `imported_files`, `written_path`, `frozen: false`, `next_step`,
+`review` (`notice`, `in_scope`, `out_of_scope`), `sections`, `warnings`,
+`suggested_allowed_paths`, `replaced`, and `contract_yaml`. `original_ask`
+is the importer's one-line header (`Import <format> spec "<label>" into an
+Intent Guard Intent Contract.`), never the spec body. Near-duplicates merge
+and path budgets are suggested exactly as for `extract`.
+
+### Only labelled sections are read
+
+`import-spec` reads only sections headed Scope, In scope, Out of scope,
+Non-goals, Requirements, Constraints, Acceptance criteria or Success
+criteria, and their common spellings: "Project scope", "Scope summary",
+"Functional requirements", Kiro's "Requirement 1: Export", "Design
+constraints", every out-of-scope spelling listed below (Not in scope, Won't,
+Excluded, Deferred work, Future work), any case, numbering and a trailing
+parenthetical ignored. "Requirements Document", the title Kiro gives a whole
+file, is not one. A `#` heading's section runs to the next heading of the
+same or a higher level, nested headings included; a bold or `Label:`
+pseudo-heading covers the list under it. Everything else in the file (an
+introduction, a background, a competitor survey, a design discussion, a
+task list under a "Tasks" heading) is not read. `sections` lists each
+section read as `<file>: <heading>`.
+
+Inside a labelled section, Gherkin is dropped: a `Feature:`, `Scenario:`,
+`Scenario Outline:`, `Background:`, `Examples:` or `Rule:` line and the
+block under it, a `Scenario:` heading and its body, a run of steps that
+opens with a title-case `Given`, and any step with a bold keyword
+(`**Given** x, **When** y, **Then** z`). An upper-case EARS requirement
+("WHEN x THE SYSTEM SHALL y") is a requirement and is kept, and so is a
+prose line that merely starts with When. Table rows are dropped.
+
+One exception: an explicit prohibition inside Gherkin is kept. A Then, And
+or But step, or a non-step line of a scenario body, that says SHALL NOT,
+MUST NOT, never, do not or don't (straight or curly apostrophe, any
+spacing) is imported without the step keyword, split at semicolons: each
+clause that carries a marker becomes its own `out_of_scope` item, from its
+marker to the clause's first full stop, as if it were a bullet under an Out
+of scope heading, and a clause with no marker is dropped ("Then the system
+SHALL NOT email the file; SHALL NOT upload to the archive bucket" gives
+both items). A comma does not end an item. An expected
+outcome that uses a kept marker is imported too ("Then the customer is
+never charged twice" gives "never charged twice"); reword it or delete the
+item before `freeze`. Every other Gherkin line is dropped, including an
+outcome written with no, cannot, can't, should not, will not, won't, avoid
+or without ("Then no file is downloaded"): write a rule you want enforced
+with one of the kept markers, or under an Out of scope heading. A Given or
+When step is always dropped; when it carries a kept marker, `import-spec`
+warns, naming the file and the step. A Then, And or But step (or a
+scenario body line) written with should not, shouldn't, cannot, can't or
+avoid and no kept marker is dropped with a warning naming the file and the
+step, because 1.9.0 imported it as a prohibition; no and without are
+dropped silently, since they open most negative outcomes.
+
+A spec with no labelled section at all yields an empty draft: no
+`out_of_scope`, one placeholder `in_scope` item saying so, and one
+placeholder acceptance criterion. A `warnings` entry, also printed on
+stderr as `warning: ...`, names the files and the headings it looked for.
+It is never a contract built from the whole file. Add one of those headings,
+or write the contract by hand.
+
+Every run also prints, on stderr, the line "Review each item; polarity is
+inferred from headings and modals and may be wrong." followed by every
+extracted `in_scope` and `out_of_scope` item, one per line. Read both lists
+before `freeze`: an item in the wrong list either authorises what the spec
+ruled out or forbids what it asked for.
+
+### How imported text is sorted
+
+Extraction reads the spec's structure, not only its sentences:
+
+- **Out-of-scope sections.** Bullets and sentences under a heading named
+  Non-goals, Out of scope, Not in scope, Won't (have), Will not, Excluded,
+  Deferred work or Future work (any level, any case, numbering ignored, and
+  also a bold line such as `**Out of scope:**` or a plain `Out of scope for
+  this fix:` line) go to `out_of_scope` and never to `in_scope`. A sentence of
+  the form "X is out of scope" also sends X to `out_of_scope`.
+- **Section extent.** A `#` heading's section runs to the next heading of the
+  same or a higher level. A child heading with no kind of its own is
+  ordinary: it never inherits out-of-scope or problem from its parent, so a
+  requirement nested under a Non-goals heading stays a requirement. A bold or
+  colon pseudo-heading of either kind covers only the list right under it and
+  closes at the first line that is not a bullet; a bold line with no kind
+  ("**Acceptance criteria**") changes nothing.
+- **Problem sections.** Under a heading named Problem, Problem statement,
+  Background, Context, Current state, Current failures or Motivation, a bare
+  "no X" or "never X" is a description of today, not a rule, and is dropped.
+  An explicit prohibition there is still a rule: Do not, MUST NOT, SHALL NOT,
+  should not, may not, a modal with never ("should never"), a clause that
+  starts with Never, and "No X SHALL ...". The whole heading must be one of
+  those words, so "Context items" is an ordinary section. Introduction is an
+  ordinary section, because every Kiro requirements.md opens with one.
+- **User stories.** A line labelled `User story:` is motivation ("As a
+  contributor, I do not want ..."), not a rule, and yields no prohibition.
+- **Tables** are skipped for every rule.
+- **Modifier negations, judged per clause.** A sentence is split into
+  clauses at a semicolon and at a comma that opens a negated clause
+  ("MUST use the staging key, never the prod key"). In a clause with a
+  positive modal (SHALL run, must use), a "with no X" where X is a resource
+  the run goes without is a modifier, not a prohibition: "CI SHALL run, with
+  no cloud credentials: terraform validate" forbids nothing. Every other
+  shape stays a prohibition: a clause that starts with No or Never, one with
+  an explicit negation, a coordinated "and never", a "no" that is the verb's
+  own object ("SHALL show no wildcard Resource"), and a "with no" that names
+  an action or a path ("with no writes to billing/"). When in doubt the
+  prohibition is kept: a false one blocks loudly, a lost one passes silently.
+- **Ranking and cap.** `out_of_scope` keeps at most 12 items, the contract
+  schema's own limit, so a draft always validates. The routed non-goals come
+  first, then explicit prohibitions (SHALL NOT, MUST NOT, should not, Do
+  not, "No X SHALL ..."), then every other prohibition. On a long Kiro spec
+  the list fills before every explicit rule fits, and the later ones are
+  dropped, security rules included: read the list `import-spec` prints, and
+  move the rules you need into the contract by hand before `freeze`.
+
+The importer no longer appends its own "Do not treat the imported contract as
+approved" sentence to the extracted text; on a spec with no prohibitions it
+was the contract's only `out_of_scope` item. `intent-guard extract` applies
+the same sorting to its input text; a prompt with no headings, tables or
+labels extracts as before, apart from the modifier-negation rule and the
+ranking.
 
 ### superpowers artifacts
 
@@ -191,7 +464,8 @@ Exits non-zero when no **approved** contract exists or staged changes drift past
 a blocking threshold. Used by the pre-commit hook / CI.
 
 A constraint whose `source` is a prose rules file (`CLAUDE.md`, `AGENTS.md`,
-`GEMINI.md`, cursor rules) is advisory: a strong match is still reported, but
+`GEMINI.md`, cursor rules, Continue rules, Kiro steering) is advisory: a
+strong match is still reported, with `advisory: true` on the finding, but
 it never contributes to a blocking threshold, including after `intent-guard
 freeze` writes it into the contract, because freezing does not change its
 `source`. Only `source: user-stated` and a constraint added by `intent-guard
@@ -207,11 +481,45 @@ correct --promote` (which records `source: user-correction`) can block.
 | `--signals "x,y"` | free-text descriptions of what changed (open vocabulary) |
 | `--message "<text>"` | latest user message (pivot detection) |
 | `--previous-contract <id>` | score current changes against an archived prior contract; informational only |
-| `--no-require-frozen` | allow a missing contract (still scores drift) |
+| `--no-require-frozen` | allow a missing or unfrozen contract; see below for what is still checked |
 | `--json` / `--log` | JSON output / append to `drift-log.jsonl` |
 
+`--no-require-frozen` with a contract (frozen or not): drift and the change
+budget are scored against it and block as usual. What the flag turns off is
+the refusal of a missing or unfrozen contract and, in pull-request mode, the
+self-approval and contract-shape refusals, which are reported instead (see
+below). With no contract at all there is nothing to score against, so nothing
+is checked: the gate prints `Intent Guard gate: skipped, no contract to check
+against` (never the ok line) and exits 0. In `--json` the status is still
+`"ok"`, so a consumer that reads only `ok` and `blocked` keeps working, and
+the result carries a `skipReason` saying nothing was checked; no other
+result has that field. `report` prints the reason on a `Skipped:` line
+after `Status: ok`, and `report --json` carries it as `gate.skipReason`.
+
+A run with a contract but no changed path to judge (no `--paths`, an empty
+`--staged`, or a `--base` with no difference, such as `HEAD`) prints
+`Intent Guard gate: ok, 0 changed paths judged` instead of the bare ok line.
+The `--json` output is unchanged: status `"ok"`, and no drift scored.
+
 Exit 0 = ok, 1 = blocked, 2 = could not run: `--base` or `--trust-base` would
-not resolve, or `config.yaml` was refused by the schema.
+not resolve or its value starts with a single dash such as `-S` (git would read
+it as an option), a control file or an archived contract the trust base lists
+could not be read, or `config.yaml` was refused by the schema.
+
+A `--base` or `--trust-base` with no value, or whose value starts with `--`, is
+a usage error instead: the value is read as missing, the usage text is printed,
+and the exit code is 1, like any other usage error. Exit 1 therefore does not
+always mean blocked; the usage text on stderr tells the two apart.
+
+`--staged` and `--base` list a moved submodule pointer even when `.gitmodules`
+or git config sets `ignore = all` for that submodule: both pass
+`--ignore-submodules=none` to git. Every git call the CLI makes runs with
+replace refs disabled (`GIT_NO_REPLACE_OBJECTS=1`, plus
+`core.useReplaceRefs=false` through `GIT_CONFIG_COUNT`, which git reads from
+2.31). On git 2.31 or newer, replace refs are disabled for every git call the
+tool makes; on an older git only the environment variable applies, which
+repository configuration can override, so git 2.31 or newer is required for
+that protection.
 
 ### Checking a pull request with `--base`
 
@@ -224,7 +532,8 @@ de-duplicated and keeps first-seen order.
 
 Git lists paths relative to the **repository root**, not to `--project`. When
 `--project` points at a subdirectory of the repo, either run the gate from the
-repository root or write the budget globs repo-relative, or nothing will match.
+repository root or write the budget globs repo-relative, or nothing will match
+(the wildcards themselves are listed under [Glob syntax](#glob-syntax)).
 
 It fails closed. An unknown ref, a directory that is not a repository, a shallow
 clone with no merge base, or a git that will not run all print one line to
@@ -236,11 +545,27 @@ there is no merge base to diff against. Either check out with `fetch-depth: 0`,
 or fetch the base ref explicitly before running the gate:
 
 ```yaml
-- uses: actions/checkout@v4
+- uses: actions/checkout@v7
   with:
     fetch-depth: 0
-- run: npx intent-guard check --project . --base origin/${{ github.base_ref }}
+- name: Install intent-guard
+  working-directory: ${{ runner.temp }}
+  run: npm install -g --ignore-scripts --prefix "$RUNNER_TEMP/ig" @vaultcompass/intent-guard@1.13.1
+- name: Check the pull request
+  working-directory: ${{ runner.temp }}
+  env:
+    BASE_REF: ${{ github.base_ref }}
+  run: |
+    "$RUNNER_TEMP/ig/bin/intent-guard" check --project "$GITHUB_WORKSPACE" \
+      --base "origin/$BASE_REF" \
+      --trust-base "origin/$BASE_REF"
 ```
+
+Install outside the checkout and call the binary by absolute path: `npx` or
+`pnpm dlx` run from inside the checkout read a `.npmrc` and a `node_modules`
+the pull request carries, so the branch being judged would choose its own
+judge. The base branch name goes through `env`, never into the script text.
+Pass `--trust-base` on every pull-request run; the next section says why.
 
 When `--previous-contract` is provided, JSON includes `crossSessionDrift`;
 this does not change the gate exit code.
@@ -250,15 +575,15 @@ this does not change the gate exit code.
 `--base` decides **which paths are judged**. `--trust-base` decides **where the
 rules come from**. They are independent, and a pull-request run passes both:
 
-```yaml
-- run: |
-    npx intent-guard check --project . \
-      --base origin/${{ github.base_ref }} \
-      --trust-base origin/${{ github.base_ref }}
+```bash
+"$RUNNER_TEMP/ig/bin/intent-guard" check --project "$GITHUB_WORKSPACE" \
+  --base "origin/$BASE_REF" \
+  --trust-base "origin/$BASE_REF"
 ```
 
-The `vaultcompasshq/intent-guard` action builds exactly that command line and
-decides both refs from the event, so a workflow using it cannot omit
+The `vaultcompasshq/intent-guard` action builds that command line, installs
+the gate outside the checkout as above (with an npm version floor and
+`npm audit signatures` on top), and decides both refs from the event, so a workflow using it cannot omit
 `--trust-base` by forgetting to type it. See the
 [README](../README.md#github-action).
 
@@ -267,6 +592,15 @@ judging, so a pull request can widen `in_scope`, delete `protected_paths`,
 write its own `frozen_by: user` and `approval`, and make the change all of
 that forbade, in one commit. The gate agrees with the rewritten contract and
 passes.
+
+So that this shape is at least visible, a `check` or `report` run given
+`--base` without `--trust-base`, whose changed set includes
+`.intent-guard/intent-contract.yaml`, `.intent-guard/config.yaml`, or anything
+under `.intent-guard/contracts/` (or the same under the legacy `.conductor/`),
+prints a `warning:` line under the verdict naming each such file and telling
+you to pass `--trust-base <ref>`. The warning is also in the JSON `warnings`
+array. It never changes the status or the exit code: a push run on a protected
+branch is a legitimate place to run `--base` alone.
 
 With it, every control input comes from `<ref>` via `git show`, and the head
 tree is the thing judged:
@@ -341,7 +675,8 @@ comparison is on resolved commits, not spellings, so a branch, a tag or a raw
 SHA pointing at the head commit are all refused alike. The realistic way in is
 `--trust-base ${{ github.sha }}`: on a `pull_request` event with the default
 `actions/checkout`, that SHA is the merge commit, which is HEAD. Pass
-`origin/${{ github.base_ref }}` instead. A branch with no commits ahead of its
+`"origin/$BASE_REF"` instead, with `BASE_REF` set from `github.base_ref` in the
+step's `env`. A branch with no commits ahead of its
 base is refused by the same rule, which is not a case this can tell apart.
 
 **A `--trust-base` whose TREE equals the head's is refused too**, exit 2, even
@@ -424,7 +759,7 @@ budget:
   allowed_paths: ["src/payments/**"]   # work must stay inside these globs
   protected_paths: ["**/legacy/**"]    # never touch
   max_files: 5                         # cap on changed files
-  allow_new_dependencies: false        # flag manifest/lockfile edits
+  allow_new_dependencies: false        # flag dependency file edits
 ```
 
 | Rule | Condition | Severity |
@@ -432,16 +767,155 @@ budget:
 | `protected_paths` | any changed path matches | hard_block |
 | `allowed_paths` | a changed path matches none of the globs | soft_block |
 | `max_files` | changed-file count exceeds the cap | soft_block |
-| `allow_new_dependencies: false` | a manifest/lockfile is edited | soft_block |
+| `allow_new_dependencies: false` | a file on the [dependency file list](#dependency-files) is edited | soft_block |
 
-Globs support `*` (within a segment), `**` (across segments), and `?`. A glob
-with no wildcard is treated as a directory prefix, so `src` and `src/` both
-cover everything under `src/` (an exact file path still matches only itself).
+#### Dependency files
+
+This is the one list of the files `allow_new_dependencies: false` watches;
+every other mention of a manifest or lockfile in this reference, the README
+and the contract schema points here. An edit to any of them, at any depth in
+the repository, is a soft block that names the file. The list is
+`DEPENDENCY_FILE_NAMES` and `isManifestPath` in `packages/core/src/budget.ts`,
+and a test fails when this table and that list disagree.
+
+| Ecosystem | Files |
+|-----------|-------|
+| Node | `package.json`, `package-lock.json`, `npm-shrinkwrap.json`, `yarn.lock`, `pnpm-lock.yaml`, `pnpm-workspace.yaml`, `bun.lock`, `bun.lockb`, `package.yaml`, `package.json5`, `.npmrc`, `.pnpmfile.cjs`, `.yarnrc.yml` |
+| Deno | `deno.json`, `deno.jsonc`, `deno.lock` |
+| Python | `pyproject.toml`, `poetry.lock`, `uv.lock`, `pdm.lock`, `Pipfile`, `Pipfile.lock`, `setup.py`, `setup.cfg`, `pylock.toml`, `pylock.*.toml`, `*requirements*.txt`, `*requirements*.in`, `*constraints*.txt`, `requirements/**/*.txt`, `requirements/**/*.in` |
+| Java and Kotlin | `pom.xml`, `build.gradle`, `build.gradle.kts`, `settings.gradle`, `settings.gradle.kts`, `gradle.lockfile`, `libs.versions.toml` |
+| Go | `go.mod`, `go.sum`, `go.work`, `go.work.sum` |
+| Rust | `Cargo.toml`, `Cargo.lock` |
+| Ruby | `Gemfile`, `Gemfile.lock`, `*.gemspec` |
+| PHP | `composer.json`, `composer.lock` |
+
+How a path is compared:
+
+- The whole last segment of the path has to be the name. `package.json.bak`,
+  `my-package.json` and `go.mod/main.go` (a directory named `go.mod`) are not
+  dependency files.
+- Case is ignored, unlike the budget globs: `PACKAGE.JSON` and `pipfile` are
+  flagged, because a case-insensitive checkout opens them as the manifest.
+- `*requirements*.txt` is a `.txt` name whose stem contains `requirements`
+  as a whole word: at the start of the stem or after a `-`, `_` or `.`, and
+  at the end of the stem or before one. `requirements.txt`,
+  `requirements-dev.txt`, `requirements_test.txt`, `dev-requirements.txt`
+  and `test-requirements.txt` match; `requirementsfoo.txt`,
+  `notrequirements.txt` and `requirements.md` do not. The `.in` form is the
+  same.
+- `*constraints*.txt` is the same rule for a pip constraints file:
+  `constraints.txt`, `dev-constraints.txt`, `constraints-py312.txt`, but not
+  `myconstraints.txt` or `constraints.in`.
+- `pylock.*.toml` is a PEP 751 lockfile with a name between `pylock.` and
+  `.toml` that contains no dot, as the PyPA file name rule states
+  (`pylock.dev.toml`, but not `pylock.dev.backup.toml`).
+- `requirements/**/*.txt` is a `.txt` file anywhere under a directory named
+  `requirements`, at any depth (`services/api/requirements/prod.txt`,
+  `requirements/prod/base.txt`, `requirements/prod/.txt`). The `.in` form is
+  the same.
+- `*.gemspec` is any name ending in `.gemspec` with at least one character
+  before it.
+
+`.npmrc`, `.pnpmfile.cjs` and `.yarnrc.yml` are configuration rather than
+manifests, and are on the list because an edit to one can change what gets
+installed without touching a manifest: a registry or an override in
+`.npmrc`, a `readPackage` hook in `.pnpmfile.cjs`, `packageExtensions` or a
+registry in `.yarnrc.yml`. An edit to one of them that changes nothing about
+dependencies is still reported.
+
+Nothing else is on the list. A file of another ecosystem (a `.csproj`, a
+`Package.swift`, a `pubspec.yaml`), another package manager configuration
+file (`pip.conf`, `uv.toml`, `bunfig.toml`, Yarn 1's `.yarnrc`), or a
+dependency file under a name not shown here is not reported by this rule;
+put it in `protected_paths`, or leave it out of `allowed_paths`, when it has
+to be watched.
+
+#### Glob syntax
+
+This is the one description of the glob syntax; every other mention of a
+glob in this reference and the README points here. The matcher is
+`matchesGlob` in `packages/core/src/budget.ts`, and it understands exactly
+three wildcards:
+
+| Wildcard | Matches |
+|----------|---------|
+| `*` | any run of characters within one path segment (never `/`) |
+| `**` | any number of whole segments; `src/**/x.ts` also matches `src/x.ts` |
+| `?` | exactly one character within a segment |
+
+A trailing `/**` covers everything under the directory **and the bare
+directory path itself**: `vendor/pay/**` matches `vendor/pay/lib.ts` and
+`vendor/pay`. The second form is how git lists a submodule pointer (a
+gitlink), with no trailing slash and nothing under it, so a protected
+`vendor/pay/**` blocks a moved submodule pointer at `vendor/pay`. The segment
+boundary still holds: `vendor/pay/**` never matches `vendor/payments`,
+`vendor/pay.txt` or `vendor/pay-old/x.ts`. Through 1.8.1 a trailing `/**`
+required something after the slash, so a submodule at exactly the protected
+root passed the gate.
+
+The matcher is shared, so this applies to `allowed_paths` as well: an
+`allowed_paths` entry `vendor/pay/**` now also allows a change listed as the
+bare path `vendor/pay` (a moved submodule pointer, or a plain file named
+exactly `vendor/pay`), which through 1.8.1 was reported as outside
+`allowed_paths`.
+
+A glob with no wildcard at all is treated as a directory prefix, so `src`
+and `src/` both cover everything under `src/`, and an exact file path still
+matches only itself. Globs are written repo-relative, as git prints paths,
+and are case-sensitive.
+
+Nothing else is a wildcard. Brace groups (`src/{a,b}/**`) and character
+classes (`src/[ab]/**`) are not expanded: the matcher escapes `{`, `}`, `[`
+and `]` as literal characters, so a glob written with either one matches only
+a path that literally contains those characters. That is not "no path at
+all": `app/[slug]/**` matches a directory literally named `[slug]`, which is
+exactly how Next.js and SvelteKit name a dynamic-route directory, so a
+protected path written that way is a real, working protection. A brace group
+written as alternation (`src/{a,b}/**`) is the case that usually matches
+nothing, because a directory literally named `{a,b}` is rare; write two
+entries instead.
+
+A `protected_paths` or `allowed_paths` entry that silently matches nothing is
+a gate that silently protects nothing, so a value is checked wherever a
+budget block can enter or leave a contract: rejected at `import-spec` and
+`freeze`, warned about at `check` and `report` until 2.0.0, in two tiers:
+
+- **Contract-level** (`intent-guard import-spec` and `intent-guard freeze` --
+  the last gate before a hand-edited draft is trusted -- refuse a NEW entry
+  with this shape, writing nothing. `intent-guard check` / `intent-guard
+  report` warn about one on an already-frozen contract in 1.7.0, naming the
+  entry and the reason and stating that it will block starting in `2.0.0`;
+  they do not refuse it yet, so an upgrade never starts blocking on its own):
+  non-empty, no leading slash, no backslash, no
+  surrounding whitespace, no `..` segment, no stray `.` segment (anywhere but
+  a leading `./`), not just `./` on its own, or `./` followed by any run of
+  trailing slashes (`.//`, `.///`), all of which normalize to nothing, and no
+  INTERNAL empty segment (`src//x`) -- a trailing one (`src//`) is accepted,
+  because the matcher strips trailing slashes before comparing a no-wildcard
+  glob, the same as it does for a single trailing slash (`src/`). A glob WITH
+  a `*` or `?` must not end in `/` (`secrets/**/`): it is matched as written,
+  no git path ends in `/`, and so the entry matches no file at all.
+  A brace group, a character class, and a leading `-` are all accepted here,
+  because a real git path can contain any of them.
+- **Flag-level** (`intent-guard extract --protected-path` only): every
+  contract-level rule above, plus no leading `-` and no brace group or
+  character class. A value typed straight into a command-line flag is far
+  more likely a typo or a shell-expansion mistake than an intended literal
+  match, and a leading `-` would otherwise be read as the next flag (most
+  concretely `--protected-path --dry-run`); a value that already made it into
+  a contract through `import-spec` or a hand edit had a chance to be
+  reviewed first.
+
 Absent `budget` means no budget enforcement, so existing contracts are
 unaffected. The
 dependency rule is intentionally coarse: a path cannot tell an add from a bump,
-so any manifest edit flags. Budget violations appear in `intent-guard check`
-reasons and in the `intent-guard report` "Change budget" section. See
+so any edit to a file on the [dependency file list](#dependency-files) flags,
+and an edit to a file that is not on it does not. Budget violations appear in `intent-guard check`
+reasons and in the `intent-guard report` "Change budget" section. An invalid
+`protected_paths` or `allowed_paths` entry on an already-frozen contract
+appears instead in `intent-guard check`'s `warnings` (and its plain-text
+`warning:` lines) and in the `intent-guard report` "Gate warnings" section,
+neither of which affects the exit code in 1.7.0. See
 [examples/intent-contracts/retry-with-budget.yaml](../examples/intent-contracts/retry-with-budget.yaml).
 
 Notes:
@@ -595,17 +1069,55 @@ it works from an `npx`/npm install.
 |------|---------|
 | `--project <root>` | target project (must contain `.git`) |
 | `--with-vault-guard` | also run `vault-guard scan --staged` in the hook |
-| `--force` | overwrite an existing `pre-commit` hook Intent Guard did not write |
+| `--force` | overwrite an existing `pre-commit` hook Intent Guard did not write, or a managed one edited after install |
 | `--json` / `--human` | output format (default JSON) |
 
-Exits `1` when the target is not a git repo or a foreign hook exists without
-`--force`. Re-installing a managed hook is idempotent. Bypass a single
-commit with `git commit --no-verify`.
+A hook is Intent Guard's own only when its second line, right after the
+shebang, is the managed header `# conductor-managed-pre-commit`. A hook that
+mentions the marker anywhere else is foreign.
+
+Exits `1`, and changes nothing (not the hook file, not `core.hooksPath`), when
+the target is not a git repo, when a foreign hook exists
+(`existing_hook_not_managed`), or when the managed hook was edited after
+install (`managed_hook_edited`): its bytes differ from the script this version
+renders. For an edited hook, pass `--force` to rewrite it (the output and
+`discardedEdits: true` in the JSON say the edits are discarded), or remove the
+edits by hand. Re-installing over an unedited managed hook is idempotent and
+exits `0`, with or without `--with-vault-guard`. A managed hook written by an
+older version that renders differently counts as edited. A managed hook whose
+line endings differ (CRLF, or a leading byte-order mark) is refused the same
+way as `managed_hook_line_endings`; convert it to LF with no byte-order mark,
+or pass `--force`. A hook that cannot be written (a read-only hooks directory
+or hook file, or a hooks path that runs through a file, with or without
+`--force`) is refused as `hook_write_failed`, also with nothing changed; the
+JSON `error` and the `--human` message carry the file system's own error.
+Bypass a single commit with `git commit --no-verify`.
+
+With no `core.hooksPath`, install asks git for the hooks directory
+(`git rev-parse --git-path hooks`): `.git/hooks` in a main checkout, and in a
+linked worktree (`git worktree add`, whose `.git` is a file) the common hooks
+directory that every worktree of the repository shares. `doctor` reads the
+same directory.
 
 When `core.hooksPath` points **outside** this repository (machine-wide hooks),
-install sets local `core.hooksPath=.git/hooks` and writes there so Git actually
-runs the gate without overwriting a shared hooks directory. In-repo custom
-paths such as `.githooks` receive the hook directly.
+install sets local `core.hooksPath` to the repository's own hooks directory
+and writes there so Git actually runs the gate without overwriting a shared
+hooks directory: `.git/hooks` from a main checkout, and from a linked worktree
+the common hooks directory as an absolute path, which every checkout of the
+repository reads (the JSON `hooksPathSetTo` carries the value). Because it
+is absolute, moving or renaming the repository directory leaves
+`core.hooksPath` naming the old path and git runs no hook; after a move, run
+`git worktree repair` if the worktrees need it and re-run `hook install`
+from a linked worktree, which sets the new path. In a linked
+worktree `git config` writes the repository's shared config, so the setting
+applies to every checkout either way. It does so only
+after the ownership check above has passed and the hook has been written; if
+setting `core.hooksPath` fails, the hook file is put back as it was and the
+install is refused as `hooks_path_localize_failed`. The shared directory's hooks then
+no longer run in this repository: the JSON carries `previousHooksPath` (that
+directory, absolute) and `--human` names the shared `pre-commit` that stops
+running. The managed hook does not chain to it. In-repo custom paths such as
+`.githooks` receive the hook directly.
 
 ## intent-guard drift / intent-guard-drift
 
@@ -632,19 +1144,39 @@ JSON. A ref that will not resolve exits 2.
 
 Validated on every load, not only by a validate subcommand. A file the schema
 refuses prints one line naming the file and the key, and exits **2**, because
-nothing was judged.
+nothing was judged. For unknown keys that line lists every unknown key in the
+file by full path, the keys each affected block does accept, and the fix. A
+refused `.conductor/config.yaml` (the pre-1.3.0 state directory name, which
+another tool may also have used) gets the fix for that case: move the file
+out of `.conductor/` if it belongs to another tool, or remove the keys and
+`git mv .conductor .intent-guard` if it is Intent Guard's.
 
 | Rule | Why |
 |------|-----|
 | drift thresholds are numbers from 0 to 100 | the drift score is capped at 100 and every band is tested with `>=`, so a band above 100 can never be entered and setting one is indistinguishable from turning the gate off |
-| `hard_block_on_critical_constraints` is a boolean | a string `"false"` is truthy, so it used to mean the opposite of what it reads as |
+| `hard_block_on_critical_constraints` is a boolean (deprecated, see below) | a string `"false"` is truthy, so it used to mean the opposite of what it reads as |
 | `drift.mode` is one of `handoff`, `file_write`, `every_turn` | anything else silently did nothing |
 | unknown keys are refused, named by full path | a dropped key is a setting the user believes is in force and is not |
 
 These are bounds on what a value may be, not on what a project may decide. A
 team that only wants to block on maximum drift can still set every band to
-100, and a team that trusts its own critical constraints can still turn
-`hard_block_on_critical_constraints` off.
+100.
+
+`hard_block_on_critical_constraints` is **deprecated** as of 1.13.1 and will
+be removed in 2.0 ([issue 96](https://github.com/vaultcompasshq/intent-guard/issues/96)).
+It has no effect: `true` and `false` give the same score, the same action and
+the same exit code. A drift score at or above the `hard_block` threshold is a
+hard block whatever the priority of the constraint behind it, and a critical
+constraint violation that scores below that threshold is not raised to one.
+Through 1.x it is still accepted, and still checked to be a boolean, so
+existing config files keep loading; a file that sets it prints one line on
+**stderr**, once per file per run:
+
+    Intent Guard: drift.hard_block_on_critical_constraints in <file> is deprecated and has no effect: ...
+
+The notice is not a finding, and it changes no JSON output and no exit code.
+Remove the line. To change when a change hard-blocks, set
+`drift.thresholds.hard_block`. `intent-guard init` no longer writes the key.
 
 The path must also be a regular file: a symlinked `config.yaml`, like a
 symlinked contract or a symlinked `.intent-guard` directory, is refused rather

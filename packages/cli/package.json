@@ -1,6 +1,6 @@
 {
   "name": "@vaultcompass/intent-guard",
-  "version": "1.5.2",
+  "version": "1.13.1",
   "type": "module",
   "description": "Unified Intent Guard CLI for intent contracts, drift checks, and session continuity",
   "license": "MIT",
@@ -42,8 +42,8 @@
     "@vaultcompass/intent-guard-skill": "workspace:*"
   },
   "devDependencies": {
-    "@types/node": "^22.10.5",
+    "@types/node": "^22.20.8",
     "typescript": "^5.7.3",
-    "vitest": "^3.0.5"
+    "vitest": "^5.1.2"
   }
 }
